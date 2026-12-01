@@ -27,17 +27,17 @@ ESIMD_INLINE int window_end(int index, int start, int kernel, bool causal) {
     return causal ? index + 1 : start + kernel;
 }
 
-template<bool SingleBlockNonCausal> class BmgNeighborhoodAttention;
+template<bool SingleBlockSquare> class BmgNeighborhoodAttention;
 
-template<bool SingleBlockNonCausal>
+template<bool SingleBlockSquare>
 void launch_na3d(sycl::queue& queue, const bf16* query, const bf16* key,
                  const bf16* value, bf16* output, int batch, int frames,
-                 int height, int width, int heads, int kt, int kh, int kw,
+                 int height, int width, int heads, int time_window, int height_window, int width_window,
                  bool causal_t, bool causal_h, bool causal_w, float scale) {
     constexpr int dim = 64, rows = 8, keys = 16;
     const int tw = (width + 3) / 4, tt = (frames + 1) / 2;
     const size_t jobs = size_t(batch) * tt * height * tw * heads;
-    queue.parallel_for<BmgNeighborhoodAttention<SingleBlockNonCausal>>(sycl::range<1>(jobs),
+    queue.parallel_for<BmgNeighborhoodAttention<SingleBlockSquare>>(sycl::range<1>(jobs),
         [=](sycl::id<1> idx) SYCL_ESIMD_KERNEL {
         size_t job = idx[0];
         const int head = job % heads;
@@ -59,9 +59,12 @@ void launch_na3d(sycl::queue& queue, const bf16* query, const bf16* key,
         simd<float, rows * keys> acc[4];
         simd<float, rows> maximum(-3.402823466e38f), denom(0.0f);
         simd<int, keys> lanes(0, 1);
-        const bool ct = !SingleBlockNonCausal && causal_t;
-        const bool ch = !SingleBlockNonCausal && causal_h;
-        const bool cw = !SingleBlockNonCausal && causal_w;
+        const int kt = std::min(frames, time_window);
+        const int kh = std::min(height, height_window);
+        const int kw = std::min(width, SingleBlockSquare ? height_window : width_window);
+        const bool ct = !SingleBlockSquare && causal_t;
+        const bool ch = !SingleBlockSquare && causal_h;
+        const bool cw = !SingleBlockSquare && causal_w;
         const int t_first = window_start(t0, frames, kt, ct);
         const int last_t = std::min(t0 + 1, frames - 1);
         const int t_end = window_end(last_t, window_start(last_t, frames, kt, ct), kt, ct);
@@ -91,7 +94,7 @@ void launch_na3d(sycl::queue& queue, const bf16* query, const bf16* key,
                 const size_t plane = base + t * frame_stride + h * plane_stride;
                 // Four consecutive queries span at most kw + 3 keys. For wider
                 // windows the same online softmax must cover every K/V block.
-                for (int block_x = x_first; block_x < x_end; block_x += keys) {
+                for (int block_x = x_first; ; block_x += keys) {
                     simd<float, rows * keys> scores(0.0f);
 #pragma unroll
                     for (int c = 0; c < 4; ++c) {
@@ -132,7 +135,8 @@ void launch_na3d(sycl::queue& queue, const bf16* query, const bf16* key,
                         simd<bf16, 256> v = bits.template bit_cast_view<bf16>();
                         acc[c] = es::xmx::dpas<8, rows, float>(acc[c], v, prob);
                     }
-                    if constexpr (SingleBlockNonCausal) break;
+                    if constexpr (SingleBlockSquare) break;
+                    if (block_x + keys >= x_end) break;
                 }
             }
         }
@@ -175,10 +179,13 @@ at::Tensor na3d_windowed(const at::Tensor& q, const at::Tensor& k, const at::Ten
                 "na3d requires an Arc Pro B70");
     auto out = at::empty_like(q);
     if (q.numel() == 0) return out;
-    const int kt = std::min(q.size(1), kernel_size[0]);
-    const int kh = std::min(q.size(2), kernel_size[1]);
-    const int kw = std::min(q.size(3), kernel_size[2]);
-    const bool single_block = kw <= 13 && !is_causal[0] && !is_causal[1] && !is_causal[2];
+    // Keep the shared square extent in the narrow kernel. Both axes clip it
+    // on the device; rectangular, causal and wide unions use the general loop.
+    const int kt = std::min<int64_t>(INT32_MAX, kernel_size[0]);
+    const int kh = std::min<int64_t>(INT32_MAX, kernel_size[1]);
+    const int kw = std::min<int64_t>(INT32_MAX, kernel_size[2]);
+    const bool single_block = kh == kw && std::min<int64_t>(q.size(3), kw) <= 13 &&
+                              !is_causal[0] && !is_causal[1] && !is_causal[2];
     auto launch = single_block ? launch_na3d<true> : launch_na3d<false>;
     launch(queue, static_cast<const bf16*>(q.data_ptr()), static_cast<const bf16*>(k.data_ptr()),
            static_cast<const bf16*>(v.data_ptr()), static_cast<bf16*>(out.data_ptr()),
