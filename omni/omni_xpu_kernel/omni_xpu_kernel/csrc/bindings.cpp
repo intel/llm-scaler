@@ -20,6 +20,10 @@
 
 namespace omni_xpu {
 namespace kitchen {
+#if defined(OMNI_XPU_ARCH_BMG)
+    torch::Tensor na3d(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                       int64_t time_window, int64_t spatial_window, double scale);
+#endif
     torch::Tensor gemv_awq_w4a16(
         torch::Tensor input, torch::Tensor packed, torch::Tensor scales,
         torch::Tensor zeros, std::optional<torch::Tensor> bias,
@@ -976,6 +980,12 @@ PYBIND11_MODULE(_C, m) {
         py::arg("state"), py::arg("key_dim"), py::arg("key_heads"),
         py::arg("scale"), py::arg("z"), py::arg("norm_weight"),
         py::arg("eps"), py::arg("snapshots") = py::none());
+#if defined(OMNI_XPU_ARCH_BMG)
+    kitchen.def("na3d", &omni_xpu::kitchen::na3d,
+                "B70 BF16 non-causal 3D neighborhood attention",
+                py::arg("q"), py::arg("k"), py::arg("v"), py::arg("time_window"),
+                py::arg("spatial_window"), py::arg("scale"));
+#endif
     kitchen.def(
         "gemv_awq_w4a16", &omni_xpu::kitchen::gemv_awq_w4a16,
         "Native XPU AWQ W4A16 GEMV and dequantized GEMM",
