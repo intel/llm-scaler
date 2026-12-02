@@ -45,7 +45,7 @@ def _ops():
 
 
 def _prepare_chunked(qkv_chunks,t,h,rope_freqs,qk_norm_weights,kmean,vscale,
-                     scale,tau,rope_eps,block_len):
+                     scale,tau,rope_eps,block_len,rope_split_half=True):
     """Keep normalized Q/K inside each chunk and full carriers in INT8."""
     from . import _prepare_bmg_policy_dispatch
     from .. import rotary
@@ -83,41 +83,52 @@ def _prepare_chunked(qkv_chunks,t,h,rope_freqs,qk_norm_weights,kmean,vscale,
         factory=lambda:iter(retained)
 
     def produce(km,vs):
+        chunk_dtype = torch.bfloat16
         c=ops.producer_begin(freqs,t,h,vs)
         offset=0
         for chunk in (factory() if factory is not None else qkv_chunks):
-            if not isinstance(chunk,torch.Tensor) or chunk.ndim!=2 or chunk.shape[1]!=3*h*128 or chunk.dtype!=torch.bfloat16 or chunk.device!=dev:
-                raise ValueError(f'projection chunks must be [M,{3*h*128}] BF16 on {dev}')
+            # Flux yields a view of the projection with its singleton batch axis.
+            if isinstance(chunk, torch.Tensor) and chunk.ndim == 3 and chunk.shape[0] == 1:
+                chunk = chunk[0]
+            if not isinstance(chunk,torch.Tensor) or chunk.ndim!=2 or chunk.shape[1]!=3*h*128 or chunk.dtype not in (torch.bfloat16, torch.float16) or chunk.device!=dev:
+                raise ValueError(f'projection chunks must be [M,{3*h*128}] BF16 or FP16 on {dev}')
             m=chunk.shape[0]
             if not m:continue
             if offset%64 or offset+m>t or (m%64 and offset+m!=t):
                 raise ValueError('chunks must cover whole 64-token blocks, except the final ragged block')
             # A private bounded copy preserves the caller's projection and keeps
             # the maintained packed H3 RMS/RoPE fast-path strides available.
-            packed=chunk.clone(memory_format=torch.contiguous_format).view(1,m,3,h,128)
+            chunk_dtype = chunk.dtype
+            packed = chunk.to(torch.bfloat16, copy=True, memory_format=torch.contiguous_format).view(1,m,3,h,128)
             q,k,v=packed.unbind(2)
-            rotary.rms_kitchen_rope_split_half_(q,k,freqs[:,offset:offset+m],
-                *weights,epsilon=float(rope_eps),rot_dim=rot)
+            rotary._rms_kitchen_rope(q, k, freqs[:,offset:offset+m], *weights, float(rope_eps),
+                                   split_half=rope_split_half, rot_dim=rot, inplace=True)
             ops.producer_chunk(q,k,v,c,km,offset,lengths)
             offset+=m
         if offset!=t:raise ValueError(f'projection chunks cover {offset} tokens, expected T={t}')
         ops.producer_finish(c,float(scale),float(tau),lengths)
-        return c
+        return c, chunk_dtype
 
     if kmean is None or vscale is None:
-        bootstrap=produce(torch.zeros((h,128),device=dev),torch.ones((h,128),device=dev))
+        bootstrap, _ = produce(torch.zeros((h,128),device=dev),torch.ones((h,128),device=dev))
         kmean,vscale=bootstrap[17][0],bootstrap[18][0]
         del bootstrap
     kmean=kmean.to(device=dev,dtype=torch.float32).contiguous()
     vscale=vscale.to(device=dev,dtype=torch.float32).clamp_min(1e-8).contiguous()
-    return produce(kmean,vscale),lengths
+    carriers, dtype = produce(kmean, vscale)
+    return carriers, lengths, dtype
 
 
-def _finish(c,scale,sinks,sink_q,topk,tail,token_aug,lengths,key_bias=None,fp16=False):
+def _finish(c,scale,sinks,sink_q,topk,tail,token_aug,lengths,key_bias=None,fp16=False,q_offset=0):
     ops=_ops()
     scores=ops.centroid_scores(c[6],c[8],c[7],c[9],scale)
-    routes,state,refs,common=ops.pooled_routes(scores,c[15],c[14],c[5],lengths,c[0].shape[1],
-        *sinks,*sink_q,topk,tail,bool(token_aug))
+    route_args = (scores, c[15], c[14], c[5], lengths, c[1].shape[1],
+                  *sinks, *sink_q, topk, tail, bool(token_aug))
+    # Older sidecars support square attention with the original argument list.
+    if q_offset:
+        routes, state, refs, common = ops.pooled_routes(*route_args, q_offset)
+    else:
+        routes, state, refs, common = ops.pooled_routes(*route_args)
     indices=counts=None
     if token_aug:
         gq,gqs,gref=ops.token_group_centroids(c[10],refs)
@@ -145,8 +156,14 @@ def is_available():
         return False
 
 
-def _controls(tokens,tau,scale,sink_blocks,sink_q,topk_ratio,token_aug):
+def supports_rectangular():
+    """Whether the loaded native sidecar supports distinct query and key lengths."""
+    return any(arg.name == "q_offset" for arg in _ops().pooled_routes.default._schema.arguments)
+
+
+def _controls(tokens,tau,scale,sink_blocks,sink_q,topk_ratio,token_aug,key_tokens=None):
     n=(tokens+63)//64
+    nk=n if key_tokens is None else (key_tokens+63)//64
     tau=float(tau);scale=128**-0.5 if scale is None else float(scale)
     ratio=float(topk_ratio)
     if not math.isfinite(tau) or not math.isfinite(scale):
@@ -155,13 +172,13 @@ def _controls(tokens,tau,scale,sink_blocks,sink_q,topk_ratio,token_aug):
         raise ValueError('topk_ratio must be zero or in (0,1)')
     if not isinstance(token_aug,int) or token_aug<0 or token_aug>256 or token_aug%64:
         raise ValueError('token_aug must be zero or a multiple of 64 through 256')
-    def pair(value,name):
+    def pair(value,name,count):
         if value is None:return (0,0)
         if len(value)!=2 or any(not isinstance(x,int) or x<0 for x in value) or value[1]<value[0]:
             raise ValueError(f'{name} must contain nonnegative integer [start,end) block indices')
-        return (min(value[0],n),min(value[1],n))
-    sb,sq=pair(sink_blocks,'sink_blocks'),pair(sink_q,'sink_q')
-    selectable=n-(sb[1]-sb[0])
+        return (min(value[0],count),min(value[1],count))
+    sb,sq=pair(sink_blocks,'sink_blocks',nk),pair(sink_q,'sink_q',n)
+    selectable=nk-(sb[1]-sb[0])
     topk=max(0,min(selectable-1,max(1,round(ratio*selectable)))) if ratio else -1
     return tau,scale,sb,sq,topk,token_aug
 
@@ -197,18 +214,28 @@ def _add_coarse(output,c,scale,lengths,gate):
 
 
 def sol_attn(q,k,v,tau=1.0,scale=None,sink_blocks=None,sink_q=None,key_bias=None,
-             topk_ratio=0.0,tail=True,block_len=None,coarse_gate=None,token_aug=0):
+             topk_ratio=0.0,tail=True,block_len=None,coarse_gate=None,token_aug=0,q_offset=0):
     """BF16/FP16 BTHD D128 Sol attention with native token augmentation."""
     from . import _prepare_bmg_policy_dispatch
     if not isinstance(q,torch.Tensor) or q.device.type!='xpu' or q.ndim!=4 or q.shape[-1]!=128 or min(q.shape[:3])<=0:
         raise ValueError('Q/K/V must be nonempty BTHD XPU tensors with D128')
     if q.dtype not in (torch.bfloat16,torch.float16):raise ValueError('Q/K/V must be BF16 or FP16')
     for x in (q,k,v):
-        if not isinstance(x,torch.Tensor) or x.device!=q.device or x.dtype!=q.dtype or x.shape!=q.shape or x.stride(-1)!=1:
-            raise ValueError('Q/K/V must share shape, dtype, XPU and a contiguous D axis')
+        if not isinstance(x,torch.Tensor) or x.device!=q.device or x.dtype!=q.dtype or x.ndim!=4 or x.stride(-1)!=1:
+            raise ValueError('Q/K/V must share dtype, XPU and a contiguous D axis')
     b,t,h,_=q.shape
-    tau,scale,sb,sq,topk,token_aug=_controls(t,tau,scale,sink_blocks,sink_q,topk_ratio,token_aug)
-    bias=_key_bias(key_bias,b,t,q.device)
+    tk=k.shape[1]
+    if k.shape != (b,tk,h,128) or v.shape != k.shape or tk < t:
+        raise ValueError("K/V must share shape and cover every query")
+    if not isinstance(q_offset,int) or not 0 <= q_offset <= tk-t:
+        raise ValueError(f"q_offset must be in [0, {tk-t}]")
+    if tk != t:
+        if block_len is not None or coarse_gate is not None:
+            raise ValueError("block_len and coarse_gate require equal query and key lengths")
+        if not supports_rectangular():
+            raise RuntimeError("installed Sol sidecar does not support rectangular attention")
+    tau,scale,sb,sq,topk,token_aug=_controls(t,tau,scale,sink_blocks,sink_q,topk_ratio,token_aug,tk)
+    bias=_key_bias(key_bias,b,tk,q.device)
     gate=_gate(coarse_gate,q.shape,q.device)
     if block_len is None:lengths=torch.empty(0,device=q.device,dtype=torch.int32)
     elif block_len.device!=q.device or block_len.dtype!=torch.int32 or block_len.shape!=((t+63)//64,):
@@ -216,20 +243,20 @@ def sol_attn(q,k,v,tau=1.0,scale=None,sink_blocks=None,sink_q=None,key_bias=None
     else:lengths=block_len.contiguous()
     _prepare_bmg_policy_dispatch(q)
     c=_ops().prepare_carriers(q,k,v,scale,tau,lengths)
-    output=_finish(c,scale,sb,sq,topk,bool(tail),token_aug,lengths,bias,q.dtype==torch.float16)
+    output=_finish(c,scale,sb,sq,topk,bool(tail),token_aug,lengths,bias,q.dtype==torch.float16,q_offset)
     return _add_coarse(output,c,scale,lengths,gate)
 
 
 def sol_attn_chunked(qkv_chunks,t,h,rope_freqs,qk_norm_weights,kmean=None,vscale=None,
                      tau=1.0,topk_ratio=0.0,scale=None,sink_blocks=None,sink_q=None,
-                     rope_eps=1e-6,tail=True,block_len=None,coarse_gate=None,token_aug=0):
-    """Return output and next K/V statistics from bounded BF16 projection chunks."""
+                     rope_eps=1e-6,tail=True,block_len=None,coarse_gate=None,token_aug=0,rope_split_half=True):
+    """Return output and next K/V statistics from bounded BF16 or FP16 projection chunks."""
     if not isinstance(t,int) or not isinstance(h,int) or t<=0 or h<=0:
         raise ValueError('sol_attn_chunked requires positive integer T and H')
     tau,scale,sb,sq,topk,token_aug=_controls(t,tau,scale,sink_blocks,sink_q,topk_ratio,token_aug)
     if not isinstance(rope_freqs,torch.Tensor):raise ValueError('rope_freqs must be an XPU tensor')
     gate=_gate(coarse_gate,(1,t,h,128),rope_freqs.device)
-    c,lengths=_prepare_chunked(qkv_chunks,t,h,rope_freqs,qk_norm_weights,kmean,vscale,
-                              scale,tau,float(rope_eps),block_len)
+    c,lengths,dtype=_prepare_chunked(qkv_chunks,t,h,rope_freqs,qk_norm_weights,kmean,vscale,
+                              scale,tau,float(rope_eps),block_len,rope_split_half)
     output=_finish(c,scale,sb,sq,topk,bool(tail),token_aug,lengths)
-    return _add_coarse(output,c,scale,lengths,gate),c[17][0],c[18][0]
+    return _add_coarse(output,c,scale,lengths,gate).to(dtype),c[17][0],c[18][0]

@@ -22,16 +22,23 @@ struct SolBlockSums {
 template <bool TrackVMax, typename T>
 SolBlockSums sol_block_sums(
     SolInputView<T> q, SolInputView<T> k, SolInputView<T> v,
-    int64_t batch, int64_t start, int64_t head, int64_t dim, int64_t length) {
+    int64_t batch, int64_t start, int64_t head, int64_t dim, int64_t length, int64_t query_length) {
   SolBlockSums sums;
   for (int64_t offset = 0; offset < length; ++offset) {
     const float vv = v(batch, start + offset, head, dim);
-    sums.q += q(batch, start + offset, head, dim);
+    if (offset < query_length) sums.q += q(batch, start + offset, head, dim);
     sums.k += k(batch, start + offset, head, dim);
     sums.v += vv;
     if constexpr (TrackVMax) sums.v_max = sycl::fmax(sums.v_max, sycl::fabs(vv));
   }
   return sums;
+}
+
+template <bool TrackVMax, typename T>
+SolBlockSums sol_block_sums(
+    SolInputView<T> q, SolInputView<T> k, SolInputView<T> v,
+    int64_t batch, int64_t start, int64_t head, int64_t dim, int64_t length) {
+  return sol_block_sums<TrackVMax>(q, k, v, batch, start, head, dim, length, length);
 }
 
 // Sol's symmetric quantizer deliberately differs from general INT8 rowwise
@@ -58,28 +65,30 @@ enum SolCarrierField { Q8, K8, V8, QS, KS, VS, CQ, CQS, CK, CKS,
   QM, KM, KMean, KVar, VSum, Threshold, VMax, NextKMean, NextVScale, KSum };
 using SolCarriers = std::vector<at::Tensor>;
 
-SolCarriers sol_allocate_carriers(const at::Tensor& reference, int64_t B, int64_t T, int64_t H, bool producer=false) {
-  const int64_t N = (T + 63) / 64;
+SolCarriers sol_allocate_carriers(const at::Tensor& reference, int64_t B, int64_t T, int64_t H, bool producer=false, int64_t key_tokens=0) {
+  if (!key_tokens) key_tokens = T;
+  const int64_t N = (T + 63) / 64, nk = (key_tokens + 63) / 64;
   const auto fp = reference.options().dtype(at::kFloat), i8 = reference.options().dtype(at::kChar);
   auto q8 = at::empty({B, H, T, 128}, i8);
-  auto k8 = at::empty_like(q8), v8 = at::empty_like(q8);
-  auto qs = at::empty({B, H, T}, fp), ks = at::empty_like(qs);
+  auto k8 = at::empty({B,H,key_tokens,128},i8), v8 = at::empty_like(k8);
+  auto qs = at::empty({B, H, T}, fp), ks = at::empty({B,H,key_tokens},fp);
   auto vs = at::empty({B, H, 128}, fp);
-  auto qm = at::empty({B, H, N, 128}, fp), km = at::empty_like(qm);
-  auto cq = at::empty({B, H, N, 128}, i8), ck = at::empty_like(cq);
-  auto cqs = at::empty({B, H, N}, fp), cks = at::empty_like(cqs);
-  auto v_sum = at::empty({B, H, N, 128}, reference.options().dtype(at::kBFloat16));
+  auto qm = at::empty({B, H, N, 128}, fp), km = at::empty({B,H,nk,128},fp);
+  auto cq = at::empty({B, H, N, 128}, i8), ck = at::empty({B,H,nk,128},i8);
+  auto cqs = at::empty({B, H, N}, fp), cks = at::empty({B,H,nk},fp);
+  auto v_sum = at::empty({B, H, nk, 128}, reference.options().dtype(at::kBFloat16));
   return {q8.permute({0,2,1,3}), k8.permute({0,2,1,3}), v8.permute({0,2,1,3}),
     qs, ks, vs, cq, cqs, ck, cks, qm, km, at::empty_like(vs), at::empty_like(vs),
-    v_sum, at::empty_like(cqs), at::empty_like(qm), producer?at::empty_like(vs):at::empty({0},fp),
+    v_sum, at::empty_like(cqs), at::empty_like(km), producer?at::empty_like(vs):at::empty({0},fp),
     producer?at::empty_like(vs):at::empty({0},fp), producer?at::empty_like(qm):at::empty({0},fp)};
 }
 
 template <typename T, bool SaveKSums = false>
 void sol_pool_chunk(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
     const SolCarriers& c, int64_t offset, const at::Tensor& block_len) {
-  const int64_t B=q.size(0), H=q.size(2), Toks=c[Q8].size(1), N=(Toks+63)/64;
-  const int64_t chunk_blocks=(q.size(1)+63)/64;
+  const int64_t B=q.size(0), H=q.size(2), Toks=c[K8].size(1), N=(Toks+63)/64;
+  const int64_t query_tokens=c[Q8].size(1), nq=(query_tokens+63)/64;
+  const int64_t chunk_blocks=(k.size(1)+63)/64;
   const auto qv=sol_input_view<T>(q), kv=sol_input_view<T>(k), vv=sol_input_view<T>(v);
   const int32_t* lengths=block_len.numel()?block_len.data_ptr<int32_t>():nullptr;
   auto* qm=c[QM].data_ptr<float>(); auto* km=c[KM].data_ptr<float>();
@@ -90,9 +99,11 @@ void sol_pool_chunk(const at::Tensor& q, const at::Tensor& k, const at::Tensor& 
     const int64_t g=item.get_group_linear_id(), d=item.get_local_linear_id();
     const int64_t block=g%chunk_blocks+offset/64, bh=g/chunk_blocks;
     const int64_t length=sol_live_length(lengths,block,Toks);
-    const auto sums=sol_block_sums<true>(qv,kv,vv,bh/H,block*64-offset,bh%H,d,length);
+    const int64_t query_length=block < nq ? sol_live_length(lengths,block,query_tokens) : 0;
+    const auto sums=sol_block_sums<true>(qv,kv,vv,bh/H,block*64-offset,bh%H,d,length,query_length);
     const int64_t out=(bh*N+block)*128+d;
-    qm[out]=sums.q/float(length); km[out]=sums.k/float(length);
+    if (query_length) qm[(bh*nq+block)*128+d]=sums.q/float(query_length);
+    km[out]=sums.k/float(length);
     vsum[out]=bf16(sums.v); vmax[out]=sums.v_max;
     if constexpr(SaveKSums) ksum[out]=sums.k;
   });
@@ -100,7 +111,7 @@ void sol_pool_chunk(const at::Tensor& q, const at::Tensor& k, const at::Tensor& 
 
 template <bool Producer>
 void sol_finish_statistics(const SolCarriers& c,const at::Tensor& block_len) {
-  const int64_t B=c[Q8].size(0), Toks=c[Q8].size(1), H=c[Q8].size(2), N=(Toks+63)/64;
+  const int64_t B=c[Q8].size(0), Toks=c[K8].size(1), H=c[Q8].size(2), N=(Toks+63)/64;
   const auto* km=c[KM].data_ptr<float>(); const auto* vmax=c[VMax].data_ptr<float>();
   const auto* ksum=c[KSum].data_ptr<float>();
   const int32_t* lengths=block_len.numel()?block_len.data_ptr<int32_t>():nullptr;
@@ -128,7 +139,7 @@ void sol_finish_statistics(const SolCarriers& c,const at::Tensor& block_len) {
 
 template <bool Producer>
 void sol_prepare_centroids(const SolCarriers& c,float scale,float tau) {
-  const int64_t B=c[Q8].size(0),H=c[Q8].size(2),N=c[QM].size(2);
+  const int64_t B=c[Q8].size(0),H=c[Q8].size(2),N=c[KM].size(2), nq=c[QM].size(2);
   const auto* qm=c[QM].data_ptr<float>(); const auto* km=c[KM].data_ptr<float>();
   const auto* mean=c[KMean].data_ptr<float>(); const auto* var=c[KVar].data_ptr<float>();
   auto* cq=c[CQ].data_ptr<int8_t>(); auto* ck=c[CK].data_ptr<int8_t>();
@@ -139,26 +150,29 @@ void sol_prepare_centroids(const SolCarriers& c,float scale,float tau) {
   submit(queue,B*H*N,[=](sycl::nd_item<1> item) {
     const int64_t group=item.get_group_linear_id(),d=item.get_local_linear_id();
     const int64_t bh=group/N,out=group*128+d;
-    const float qmean=qm[out],centered_k=km[out]-mean[bh*128+d];
+    const int64_t block=group%N, qgroup=bh*nq+block;
+    const float qmean=block<nq ? qm[qgroup*128+d] : 0, centered_k=km[out]-mean[bh*128+d];
     const float qmax=sycl::reduce_over_group(item.get_group(),sycl::fabs(qmean),sycl::maximum<float>());
     const float kmax=sycl::reduce_over_group(item.get_group(),sycl::fabs(centered_k),sycl::maximum<float>());
     const float qscale=sycl::fmax(qmax/127.0f,1e-8f),kscale=sycl::fmax(kmax/127.0f,1e-12f);
     const int8_t quantized_q=sol_q8(qmean,1.0f/qscale);
-    cq[out]=quantized_q; ck[out]=sol_q8(centered_k,1.0f/kscale);
+    if (block<nq) cq[qgroup*128+d]=quantized_q;
+    ck[out]=sol_q8(centered_k,1.0f/kscale);
     // The producer's threshold uses its quantized/dequantized centroid;
     // ordinary preprocessing uses the raw pooled Q mean.
     const float threshold_q=Producer?float(quantized_q)*qscale:qmean;
     const float variance=sycl::reduce_over_group(item.get_group(),
       threshold_q*threshold_q*var[bh*128+d],sycl::plus<float>());
-    if(d==0) { cqs[group]=qscale; cks[group]=kscale;
-      threshold[group]=tau*sycl::sqrt(variance*log2scale*log2scale+1e-6f); }
+    if(d==0) { cks[group]=kscale;
+      if (block<nq) { cqs[qgroup]=qscale; threshold[qgroup]=tau*sycl::sqrt(variance*log2scale*log2scale+1e-6f); }
+    }
   });
 }
 
 template <typename T>
 void sol_quantize_chunk(const at::Tensor& q,const at::Tensor& k,const at::Tensor& v,
     const SolCarriers& c,const at::Tensor& key_mean,int64_t offset,const at::Tensor& block_len) {
-  const int64_t B=q.size(0),H=q.size(2),M=q.size(1),Toks=c[Q8].size(1);
+  const int64_t B=q.size(0),H=q.size(2),M=k.size(1),Toks=c[K8].size(1),query_tokens=c[Q8].size(1);
   const auto qv=sol_input_view<T>(q),kv=sol_input_view<T>(k),vv=sol_input_view<T>(v);
   const int32_t* lengths=block_len.numel()?block_len.data_ptr<int32_t>():nullptr;
   const auto* mean=key_mean.data_ptr<float>(); const auto* vs=c[VS].data_ptr<float>();
@@ -174,13 +188,13 @@ void sol_quantize_chunk(const at::Tensor& q,const at::Tensor& k,const at::Tensor
       const int64_t local_row=item.get_group_linear_id()*RowsPerWG+sg.get_group_linear_id();
       if(local_row>=rows)return;
       const int64_t bh=local_row/M,token=local_row%M,global_token=offset+token;
-      const int64_t row=bh*Toks+global_token;
+      const int64_t row=bh*Toks+global_token, qrow=bh*query_tokens+global_token;
       const bool live=global_token%64<sol_live_length(lengths,global_token/64,Toks);
       float qreg[4],kreg[4],vreg[4]; float qmax=0,kmax=0;
 #pragma unroll
       for(int i=0;i<4;++i) {
         const int d=lane+i*SG;
-        qreg[i]=live?qv(bh/H,token,bh%H,d):0;
+        qreg[i]=live && global_token<query_tokens?qv(bh/H,token,bh%H,d):0;
         kreg[i]=live?kv(bh/H,token,bh%H,d)-mean[bh*128+d]:0;
         vreg[i]=live?vv(bh/H,token,bh%H,d):0;
         qmax=sycl::fmax(qmax,sycl::fabs(qreg[i])); kmax=sycl::fmax(kmax,sycl::fabs(kreg[i]));
@@ -188,11 +202,11 @@ void sol_quantize_chunk(const at::Tensor& q,const at::Tensor& k,const at::Tensor
       qmax=sycl::reduce_over_group(sg,qmax,sycl::maximum<float>());
       kmax=sycl::reduce_over_group(sg,kmax,sycl::maximum<float>());
       const float qscale=sycl::fmax(qmax/127.0f,1e-8f),kscale=sycl::fmax(kmax/127.0f,1e-8f);
-      if(lane==0) {qs[row]=live?qscale:0;ks[row]=live?kscale:0;}
+      if(lane==0) {if (global_token<query_tokens) qs[qrow]=live?qscale:0;ks[row]=live?kscale:0;}
 #pragma unroll
       for(int i=0;i<4;++i) {
         const int d=lane+i*SG;
-        q8[row*128+d]=sol_q8(qreg[i],1.0f/qscale);
+        if (global_token<query_tokens) q8[qrow*128+d]=sol_q8(qreg[i],1.0f/qscale);
         k8[row*128+d]=sol_q8(kreg[i],1.0f/kscale);
         v8[row*128+d]=sol_q8(vreg[i],1.0f/vs[bh*128+d]);
       }
@@ -203,7 +217,7 @@ void sol_quantize_chunk(const at::Tensor& q,const at::Tensor& k,const at::Tensor
 template <typename T>
 SolCarriers prepare_carriers_typed(const at::Tensor& q,const at::Tensor& k,const at::Tensor& v,
     float scale,float tau,const at::Tensor& block_len) {
-  auto c=sol_allocate_carriers(q,q.size(0),q.size(1),q.size(2));
+  auto c=sol_allocate_carriers(q,q.size(0),q.size(1),q.size(2),false,k.size(1));
   sol_pool_chunk<T>(q,k,v,c,0,block_len);
   sol_finish_statistics<false>(c,block_len);
   sol_prepare_centroids<false>(c,scale,tau);
@@ -218,8 +232,12 @@ std::vector<at::Tensor> prepare_carriers(
       q.size(1) > 0 && q.size(2) > 0 && q.size(3) == 128 &&
       (q.scalar_type() == at::kBFloat16 || q.scalar_type() == at::kHalf),
       "Sol carriers require nonempty BF16/FP16 BTHD XPU input with D128");
+  TORCH_CHECK(k.dim()==4 && k.size(0)==q.size(0) && k.size(1)>=q.size(1) &&
+      k.size(2)==q.size(2) && k.size(3)==128 && v.sizes()==k.sizes(),
+      "Sol K/V must share shape and cover all query rows");
+  TORCH_CHECK(k.size(1)==q.size(1) || block_len.numel()==0, "block_len requires equal query and key lengths");
   for (const auto& tensor : {q, k, v}) {
-    TORCH_CHECK(tensor.sizes() == q.sizes() && tensor.scalar_type() == q.scalar_type() &&
+    TORCH_CHECK(tensor.scalar_type() == q.scalar_type() &&
         tensor.device() == q.device() && tensor.stride(3) == 1,
         "Sol Q/K/V must share shape, dtype, device and a contiguous D axis");
   }

@@ -37,8 +37,9 @@ def test_chunked_norm_carriers_bootstrap_and_replay(tokens,chunk_size,heads,rot,
         return iter(chunks)
     km=torch.randn((heads,128),device='xpu',generator=gen)*0.1
     vs=torch.rand((heads,128),device='xpu',generator=gen)*0.02+0.005
-    c,returned_lengths=_prepare_chunked(factory if callable_input else iter(chunks),tokens,heads,freqs,weights,
+    c,returned_lengths,dtype=_prepare_chunked(factory if callable_input else iter(chunks),tokens,heads,freqs,weights,
         None if bootstrap else km,None if bootstrap else vs,128**-0.5,1.3,1e-6,lengths)
+    assert dtype == source.dtype
     if callable_input:assert len(invocations)==(2 if bootstrap else 1)
     torch.testing.assert_close(source,snapshot,rtol=0,atol=0)
     torch.testing.assert_close(returned_lengths,lengths,rtol=0,atol=0)
@@ -96,8 +97,35 @@ def test_chunked_rejects_bad_coverage_and_projection(kind):
     if kind=='unaligned':chunks=[q[:63],q[:2]]
     if kind=='width':chunks=[q[:,:-1]]
     if kind=='dtype':chunks=[q.float()]
-    if kind=='rank':chunks=[q.unsqueeze(0)]
+    if kind=='rank':chunks=[q.unsqueeze(0).expand(2,-1,-1)]
     with pytest.raises(ValueError):
         _prepare_chunked(chunks,t,h,freqs,(torch.ones(128,device='xpu'),)*2,
             torch.zeros((h,128),device='xpu'),torch.ones((h,128),device='xpu'),128**-0.5,1.3,1e-6,None)
     assert bool((q==0).all().item())
+
+
+@pytest.mark.parametrize("rot", [64, 128])
+def test_interleaved_fp16_matches_split_half_after_reordering(rot):
+    from omni_xpu_kernel.cute.sol_attn_v2 import sol_attn_chunked
+
+    tokens, heads = 131, 2
+    rng = torch.Generator(device="xpu").manual_seed(134)
+    source = torch.randn(tokens, 3, heads, 128, generator=rng, device="xpu", dtype=torch.float16)
+    angles = torch.randn(tokens, rot//2, generator=rng, device="xpu")
+    cos, sin = angles.cos(), angles.sin()
+    freqs = torch.stack((cos,-sin,sin,cos),dim=-1).reshape(1,tokens,1,rot//2,2,2)
+    weights = tuple(torch.rand(128, generator=rng, device="xpu") for _ in range(2))
+    order = torch.cat((torch.arange(0,rot,2),torch.arange(1,rot,2),torch.arange(rot,128))).to("xpu")
+    baseline = source.bfloat16()
+    baseline[:,:2] = baseline[:,:2].index_select(-1,order)
+    def chunks(tensor):
+        return tensor.reshape(tokens,-1).split(64)
+    expected, km, vs = sol_attn_chunked(chunks(baseline),tokens,heads,freqs,
+                                        tuple(w.index_select(0,order) for w in weights))
+    result, interleaved_km, interleaved_vs = sol_attn_chunked(
+        (chunk.unsqueeze(0) for chunk in chunks(source)),tokens,heads,freqs,weights,rope_split_half=False)
+    assert result.dtype == torch.float16
+    torch.testing.assert_close(interleaved_km.index_select(-1,order), km, rtol=.005, atol=.001)
+    torch.testing.assert_close(interleaved_vs, vs, rtol=0, atol=0)
+    # DPAS accumulation order can change after permuting Q/K channels.
+    torch.testing.assert_close(result, expected.half(), rtol=.02, atol=.015)

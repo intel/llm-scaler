@@ -648,6 +648,7 @@ struct SolFwdMainloop : DenseMainloop {
     int extra_budget = 0;
     float* selected_state = nullptr;
     const float* row_state = nullptr;
+    int query_tokens = 0;
   };
 
   struct Arguments {
@@ -802,7 +803,7 @@ struct SolFwdMainloop : DenseMainloop {
       int,
       int,
       int thr_id,
-      int seq_len,
+      int sequence_length,
       int,
       int l_coord,
       int,
@@ -811,6 +812,9 @@ struct SolFwdMainloop : DenseMainloop {
       TensorV_cache2D const& = TensorV_cache2D{}) {
     using namespace sycl::ext::oneapi::this_work_item;
 
+    const int seq_len = PreparedState ? sol_params.tokens : sequence_length;
+    const int query_tokens = PreparedState ? sol_params.prepared.query_tokens : sequence_length;
+    const int query_blocks = cute::ceil_div(query_tokens, 64);
     constexpr int kQueryBlocksPerWorkgroup = QueryBlocksPerWorkgroup;
     constexpr int kQuerySubgroups =
         decltype(size<0>(SubgroupLayoutQK{}))::value;
@@ -822,7 +826,7 @@ struct SolFwdMainloop : DenseMainloop {
         get<0>(blk_qv) * kQueryBlocksPerWorkgroup +
         subgroup_id / kSubgroupsPerQueryBlock;
     const int query_block = cute::min(
-        query_block_unclamped, sol_params.blocks - 1);
+        query_block_unclamped, query_blocks - 1);
     const auto* current_k = cute::raw_pointer_cast(K_2D.data());
     const int64_t k_offset = current_k - sol_params.k_base;
     const int64_t head_offset =
@@ -858,12 +862,12 @@ struct SolFwdMainloop : DenseMainloop {
     const float* query_centroid = PreparedState ? nullptr :
         sol_params.q_centroids + summary_offset + query_block * 128;
     const float route_threshold = PreparedState ? 0.0f :
-        sol_params.thresholds[batch_head * sol_params.blocks + query_block];
+        sol_params.thresholds[batch_head * query_blocks + query_block];
     const uint8_t* key_sinks = PreparedState ? nullptr :
         sol_params.key_sinks + batch_head * sol_params.blocks;
 #else
     const int route_offset =
-        (batch_head * sol_params.blocks + query_block) * sol_params.blocks;
+        (batch_head * query_blocks + query_block) * sol_params.blocks;
     const uint8_t* route = sol_params.routes + route_offset;
 #endif
 
@@ -883,7 +887,7 @@ struct SolFwdMainloop : DenseMainloop {
     // Use CUTE's row fragment/broadcast mapping, as for online-softmax maxima.
     FragARow prepared_q_scales;
     if constexpr (PreparedState) {
-      auto gc = local_tile(make_identity_tensor(make_shape(seq_len, seq_len)),
+      auto gc = local_tile(make_identity_tensor(make_shape(query_tokens, seq_len)),
           take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), 0));
       auto coords = thr_mma_qk.partition_C(gc);
       const int lane = thr_id % cute::intel::sg_size;
@@ -891,7 +895,7 @@ struct SolFwdMainloop : DenseMainloop {
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < prepared_q_scales.size(); ++i) {
         const int row = row_base + lane + i * cute::intel::sg_size;
-        prepared_q_scales(i) = row < seq_len ? sol_params.prepared.q_scale[batch_head * seq_len + row] : 0;
+        prepared_q_scales(i) = row < query_tokens ? sol_params.prepared.q_scale[batch_head * query_tokens + row] : 0;
       }
     }
     auto tSrQ = thr_mma_qk.partition_sg_fragment_A(gQ(_, _, 0));
@@ -1049,7 +1053,7 @@ struct SolFwdMainloop : DenseMainloop {
       const int dim = index % 128;
       const int route_query_block = cute::min(
           get<0>(blk_qv) * kQueryBlocksPerWorkgroup + query_slot,
-          sol_params.blocks - 1);
+          query_blocks - 1);
       sol_shared.route_query_centroids[index] = sol_params.q_centroids[
           summary_offset + route_query_block * 128 + dim];
     }
@@ -1073,7 +1077,7 @@ struct SolFwdMainloop : DenseMainloop {
            ++query_slot) {
         const int route_query_block = cute::min(
             get<0>(blk_qv) * kQueryBlocksPerWorkgroup + query_slot,
-            sol_params.blocks - 1);
+            query_blocks - 1);
         route_query_centroid_columns[item][query_slot] =
             sol_params.q_centroids[
                 summary_offset + route_query_block * 128 + dim];
@@ -1091,7 +1095,7 @@ struct SolFwdMainloop : DenseMainloop {
     auto route_block = [&](int key_block) {
       if constexpr (PreparedState) {
         return sol_params.prepared.routes[
-            (batch_head * sol_params.blocks + query_block) *
+            (batch_head * query_blocks + query_block) *
                 sol_params.blocks + key_block] != 0;
       } else {
       const int distance = query_block > key_block
@@ -1103,7 +1107,7 @@ struct SolFwdMainloop : DenseMainloop {
       if constexpr (ControlAware) {
         if (sol_params.route_inclusive) {
           return sol_params.topk_routes[
-              (batch_head * sol_params.blocks + query_block) *
+              (batch_head * query_blocks + query_block) *
                   sol_params.blocks + key_block] != 0;
         }
       }
@@ -1165,13 +1169,13 @@ struct SolFwdMainloop : DenseMainloop {
                ++query_slot) {
             const int route_query_block = cute::min(
                 get<0>(blk_qv) * kQueryBlocksPerWorkgroup + query_slot,
-                sol_params.blocks - 1);
+                query_blocks - 1);
             const int distance = route_query_block > key_block
                 ? route_query_block - key_block
                 : key_block - route_query_block;
             if (key_sinks[key_block] != 0 || distance <= 1 ||
                 sol_params.topk_routes[
-                    (batch_head * sol_params.blocks + route_query_block) *
+                    (batch_head * query_blocks + route_query_block) *
                         sol_params.blocks + key_block] != 0) {
               columns |= uint8_t(1) << query_slot;
             }
@@ -1213,12 +1217,12 @@ struct SolFwdMainloop : DenseMainloop {
            ++query_slot) {
         const int route_query_block = cute::min(
             get<0>(blk_qv) * kQueryBlocksPerWorkgroup + query_slot,
-            sol_params.blocks - 1);
+            query_blocks - 1);
         const float score = sycl::reduce_over_group(
             sg, partial[query_slot], sycl::plus<float>()) *
             sol_params.scale;
         const float threshold = sol_params.thresholds[
-            batch_head * sol_params.blocks + route_query_block];
+            batch_head * query_blocks + route_query_block];
         const int distance = route_query_block > key_block
             ? route_query_block - key_block
             : key_block - route_query_block;
@@ -1234,7 +1238,7 @@ struct SolFwdMainloop : DenseMainloop {
 
     auto selected_key = [&](int slot) {
       if constexpr (TokenAugmented) {
-        const int group = batch_head * cute::ceil_div(sol_params.blocks, 2) + query_block / 2;
+        const int group = batch_head * cute::ceil_div(query_blocks, 2) + query_block / 2;
         const int count = cute::min(sol_params.prepared.extra_budget,
             cute::max(0, sol_params.prepared.extra_counts[group]));
         if (slot >= count) return -1;
@@ -1338,7 +1342,7 @@ struct SolFwdMainloop : DenseMainloop {
       }
       const int key_extent = Selected ? sol_params.prepared.extra_budget :
           (approximate ? sol_params.blocks : seq_len);
-      Tensor cScores = make_identity_tensor(make_shape(seq_len, key_extent));
+      Tensor cScores = make_identity_tensor(make_shape(query_tokens, key_extent));
       Tensor gScores = local_tile(
           cScores, take<0, 2>(TileShapeQK{}),
           make_coord(get<0>(blk_qv), tile_index));
@@ -1764,7 +1768,7 @@ struct SolFwdMainloop : DenseMainloop {
     } // ordinary routed/pooled attention
     if constexpr (TokenAugmented) {
       constexpr int Groups = (QueryBlocksPerWorkgroup + 1) / 2;
-      const int groups_per_head = cute::ceil_div(sol_params.blocks, 2);
+      const int groups_per_head = cute::ceil_div(query_blocks, 2);
       const int first_group = int(get<0>(blk_qv)) * QueryBlocksPerWorkgroup / 2;
       const int group = batch_head * groups_per_head + query_block / 2;
       const int count = cute::min(sol_params.prepared.extra_budget,
@@ -1830,7 +1834,7 @@ struct SolFwdMainloop : DenseMainloop {
         sol_reduce_horizontal(tA_partial_sum, sycl::plus<void>{});
     if constexpr (PreparedState) {
       const float* tail = sol_params.prepared.tail_state +
-          (batch_head * sol_params.blocks + query_block) * 130;
+          (batch_head * query_blocks + query_block) * 130;
       const float tail_sum = SelectedOnly ? 0.0f : tail[1];
       FragARow exact_rescale, tail_rescale;
       CUTLASS_PRAGMA_UNROLL
@@ -1841,7 +1845,7 @@ struct SolFwdMainloop : DenseMainloop {
         tA_max(i) = maximum;
         tA_sum_full(i) = tA_sum_full(i) * exact_rescale(i) + tail_sum * tail_rescale(i);
       }
-      Tensor cOutput = make_identity_tensor(make_shape(seq_len, 128));
+      Tensor cOutput = make_identity_tensor(make_shape(query_tokens, 128));
       Tensor gOutput = local_tile(
           cOutput, make_shape(get<0>(TileShapeQK{}), get<1>(tile_shape_v)),
           make_coord(get<0>(blk_qv), get<1>(blk_qv)));
@@ -1864,9 +1868,9 @@ struct SolFwdMainloop : DenseMainloop {
         for (int i = 0; i < tArA.size(); ++i) {
           const int row = get<0>(output_coords(i));
           const int dim = get<1>(output_coords(i));
-          if (dim == 0 && row < seq_len) {
+          if (dim == 0 && row < query_tokens) {
             float* state = sol_params.prepared.selected_state +
-                (int64_t(batch_head) * seq_len + row) * 144;
+                (int64_t(batch_head) * query_tokens + row) * 144;
             state[0] = broadcast<0>(tA_max, tArA, i);
             state[1] = broadcast<0>(tA_sum_full, tArA, i);
           }
@@ -1883,8 +1887,8 @@ struct SolFwdMainloop : DenseMainloop {
         for (int i = 0; i < tA_max.size(); ++i) {
           const int row = row_base + lane + i * cute::intel::sg_size;
           const float* state = sol_params.prepared.row_state +
-              (int64_t(batch_head) * seq_len + cute::min(row,seq_len-1)) * 144;
-          const float selected_sum = row < seq_len ? state[1] : 0.0f;
+              (int64_t(batch_head) * query_tokens + cute::min(row,query_tokens-1)) * 144;
+          const float selected_sum = row < query_tokens ? state[1] : 0.0f;
           const float maximum = selected_sum > 0 ? sycl::max(tA_max(i), state[0]) : tA_max(i);
           ordinary_rescale(i) = tA_sum_full(i) > 0 ? sycl::native::exp2(tA_max(i)-maximum) : 0.0f;
           selected_weight(i) = selected_sum > 0 ? selected_sum * sycl::native::exp2(state[0]-maximum) : 0.0f;
@@ -1895,8 +1899,8 @@ struct SolFwdMainloop : DenseMainloop {
         for (int i = 0; i < tArA.size(); ++i) {
           const int row = get<0>(output_coords(i));
           const int dim = get<1>(output_coords(i));
-          const float selected_output = row < seq_len ? sol_params.prepared.row_state[
-              (int64_t(batch_head)*seq_len+row)*144+16+dim] : 0.0f;
+          const float selected_output = row < query_tokens ? sol_params.prepared.row_state[
+              (int64_t(batch_head)*query_tokens+row)*144+16+dim] : 0.0f;
           tArA(i) = tArA(i)*broadcast<0>(ordinary_rescale,tArA,i) +
               selected_output*broadcast<0>(selected_weight,tArA,i);
         }

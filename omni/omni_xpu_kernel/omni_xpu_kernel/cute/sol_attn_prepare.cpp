@@ -534,7 +534,7 @@ TORCH_LIBRARY_FRAGMENT(omni_xpu_sol_attn, m) {
   m.def("merge_token_tail(Tensor pooled, Tensor grouped) -> Tensor");
   m.def("token_group_centroids(Tensor qmean, Tensor refs) -> Tensor[]");
   m.def("token_bin_cutoff(Tensor hist, int budget) -> Tensor");
-  m.def("pooled_routes(Tensor scores, Tensor threshold, Tensor v_sum, Tensor v_scale, Tensor block_len, int tokens, int sink_start, int sink_end, int sink_q_start, int sink_q_end, int topk, bool tail, bool token_groups) -> Tensor[]");
+  m.def("pooled_routes(Tensor scores, Tensor threshold, Tensor v_sum, Tensor v_scale, Tensor block_len, int tokens, int sink_start, int sink_end, int sink_q_start, int sink_q_end, int topk, bool tail, bool token_groups, int q_offset=0) -> Tensor[]");
   m.def("prepare_carriers(Tensor q, Tensor k, Tensor v, float scale, float tau, Tensor block_len) -> Tensor[]");
 #if SOL_ATTN_INLINE_ROUTE
   m.def(
