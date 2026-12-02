@@ -66,7 +66,7 @@ versions each source wheel accepts, and image validation checks both identities.
 
 For the default ComfyUI 0.45.0 source build, official Kitchen 0.2.41 uses the matching
 0.2.41 provider source at `xiangyuT/comfy-kitchen-xpu`
-(`f27f58782c51b6ab314b4cc0f6e65c8a6bafa277`). This provider includes packed W4A8
+(`d7f2b1554f6c3ddb77cf1f7b130d95cb8dbf50ce`). This provider includes packed W4A8
 decode for one to eight rows, with explicit errors for incompatible decode
 contracts or a missing native companion, alongside the native XPU LLM
 decode/cache and deferred-state adapters paired with the Omni kernels in this

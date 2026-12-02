@@ -95,7 +95,7 @@ COMPONENT_PINS = {
     ),
     "COMFY_KITCHEN_COMMIT": (
         "KITCHEN_COMMIT",
-        "f27f58782c51b6ab314b4cc0f6e65c8a6bafa277",
+        "d7f2b1554f6c3ddb77cf1f7b130d95cb8dbf50ce",
     ),
     "COMFY_KITCHEN_VERSION": ("KITCHEN_VERSION", "0.2.41"),
     "COMFY_KITCHEN_PROVIDER_VERSION": (
