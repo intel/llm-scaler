@@ -149,7 +149,7 @@ The focused source build selects:
   pinned to `989d93d0d968e704c589ce0146bb18c77f6b50cc`;
 - `omni_xpu_kernel`, built for the selected Torch minor and XPU target;
 - official `comfy-kitchen==0.2.41` plus the matching co-installable XPU runtime provider
-  from [`comfy-kitchen-xpu` revision](https://github.com/xiangyuT/comfy-kitchen-xpu/commit/f27f58782c51b6ab314b4cc0f6e65c8a6bafa277),
+  from [`comfy-kitchen-xpu` revision](https://github.com/xiangyuT/comfy-kitchen-xpu/commit/8e566e358f7cca15981f859b033597e362552fc6),
   including the managed GGUF and Nunchaku W4A16 routes;
 - official `comfy-aimdo==0.6.0` plus the co-installable XPU runtime provider
   from [`comfy-aimdo-xpu` revision](https://github.com/xiangyuT/comfy-aimdo-xpu/commit/3bc6afbcb92e10a2d4737e79d170190ed787bf89),
