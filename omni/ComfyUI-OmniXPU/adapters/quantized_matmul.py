@@ -1,4 +1,4 @@
-"""Expose available Kitchen INT8 formats to ComfyUI's model eligibility check."""
+"""Expose available Kitchen quantized formats to ComfyUI's model eligibility check."""
 from functools import wraps
 import inspect
 
@@ -12,7 +12,8 @@ _INT8_OPERATIONS = (
 )
 
 
-def _wrap(original, default_device, registry, backend_error, packed_w4_available=lambda: False):
+def _wrap(original, default_device, registry, backend_error, packed_w4_available=lambda: False,
+          cr_w4a4_available=lambda device: False):
     @wraps(original)
     def disabled_formats(device=None):
         disabled = set(original(device))
@@ -35,6 +36,12 @@ def _wrap(original, default_device, registry, backend_error, packed_w4_available
                 w4_native = False
             if w4_native:
                 disabled.discard('asym_w4a8_int8')
+        if cr_w4a4_available(target):
+            try:
+                if registry.get_capable_backend('convrot_w4a4_linear') == 'xpu':
+                    disabled.discard('convrot_w4a4')
+            except backend_error:
+                pass
         return disabled
 
     setattr(disabled_formats, _MARKER, original)
@@ -61,7 +68,7 @@ def apply():
         return False, f'quantized-format eligibility is unavailable: {error}'
     ops.get_disabled_quant_formats = _wrap(
         original, management.get_torch_device, registry, BackendError,
-        _packed_w4_available)
+        _packed_w4_available, _cr_w4a4_available)
     return True, ''
 
 
@@ -70,3 +77,11 @@ def _packed_w4_available():
 
     available = getattr(int8, 'supports_w4a8_linear_prequantized', None)
     return callable(available) and available()
+
+
+def _cr_w4a4_available(device):
+    try:
+        from comfy_kitchen.backends.xpu import supports_convrot_w4a4_dpas
+    except ImportError:
+        return False
+    return callable(supports_convrot_w4a4_dpas) and supports_convrot_w4a4_dpas(device)

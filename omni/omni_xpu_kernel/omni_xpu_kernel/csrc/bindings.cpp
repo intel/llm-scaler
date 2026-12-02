@@ -22,6 +22,9 @@
 namespace omni_xpu {
 namespace kitchen {
 #if defined(OMNI_XPU_ARCH_BMG)
+    std::optional<torch::Tensor> try_convrot_w4a4_dpas(
+        const torch::Tensor& rotated, const torch::Tensor& qweight, const torch::Tensor& wscales,
+        const std::optional<torch::Tensor>& bias);
     torch::Tensor na3d(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                        int64_t time_window, int64_t spatial_window, double scale);
     torch::Tensor na3d_windowed(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
@@ -985,6 +988,9 @@ PYBIND11_MODULE(_C, m) {
         py::arg("scale"), py::arg("z"), py::arg("norm_weight"),
         py::arg("eps"), py::arg("snapshots") = py::none());
 #if defined(OMNI_XPU_ARCH_BMG)
+    kitchen.def("try_convrot_w4a4_dpas", &omni_xpu::kitchen::try_convrot_w4a4_dpas,
+        py::arg("rotated"), py::arg("qweight"), py::arg("wscales"), py::arg("bias") = py::none(),
+        "Try packed B70 S4 x S4 projection after ConvRot; return None for unsupported inputs.");
     kitchen.def("na3d_windowed", &omni_xpu::kitchen::na3d_windowed,
                 "B70 BF16 neighborhood attention with per-axis windows and causality",
                 py::arg("q"), py::arg("k"), py::arg("v"), py::arg("kernel_size"),
