@@ -35,6 +35,10 @@ def _wrap(original, default_device, registry, backend_error, packed_w4_available
                 w4_native = False
             if w4_native:
                 disabled.discard('asym_w4a8_int8')
+                for bits in (3, 5):
+                    name = f'w{bits}a8_int8'
+                    if name in disabled and _kitchen_supports_packed_bits(bits):
+                        disabled.discard(name)
         return disabled
 
     setattr(disabled_formats, _MARKER, original)
@@ -70,3 +74,13 @@ def _packed_w4_available():
 
     available = getattr(int8, 'supports_w4a8_linear_prequantized', None)
     return callable(available) and available()
+
+
+def _kitchen_supports_packed_bits(bits):
+    try:
+        from comfy_kitchen.backends.xpu import w4a8_int8
+    except ImportError:
+        return False
+
+    probe = getattr(w4a8_int8, 'supports_packed_bits', None)
+    return callable(probe) and probe(bits)

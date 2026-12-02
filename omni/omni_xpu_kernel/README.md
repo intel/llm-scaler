@@ -435,17 +435,20 @@ output = int8.int8_linear_prequantized(
 )
 ```
 
-### Grouped W4A8 decode
+### Grouped W3A8, W4A8 and W5A8 decode
 
 `int8.w4a8_linear_prequantized` consumes contiguous rowwise INT8 activations,
-canonical packed INT4 weights `[N, K/2]`, FP32 or FP8 E4M3 group scales
-`[N, K/group_size]`, channel scales and an optional FP32 codebook of 16 values.
-It rounds decoded weights onto the INT8 grid inside the integer dot product,
-then applies output scales and bias without materializing an INT8 weight matrix.
-The output retains the activation's leading dimensions and supports FP32,
-FP16 and BF16. Query `int8.supports_w4a8_linear_prequantized()` for the loaded
-core's availability. Kitchen selects this decode path for one to eight rows;
-prefill and other formats retain their existing routes.
+packed INT8 storage of shape `[N, K * bits / 8]`, FP32 or FP8 E4M3 group
+scales, and per-channel or scalar output scales. W3 uses an eight-entry FP32
+codebook. W4 takes an optional 16-entry codebook. W5 uses uniform levels
+with zero point 16. W3 and W5 require K divisible by 64 and a group size
+divisible by 16.
+
+Kitchen selects packed decode for one to eight rows. The kernel decodes each
+weight onto the INT8 grid inside the dot product and applies output scales
+and bias. The output retains the activation's leading dimensions and supports
+FP32, FP16 and BF16. Query `int8.supports_w4a8_packed_bits(bits)` for the
+installed core's supported widths.
 
 ### FP8 and GGUF
 
