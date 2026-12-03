@@ -37,6 +37,13 @@ COMPONENTS = (
         "adapters/quantized_matmul.py",
     ),
     Component(
+        "moss_w4a4_qkv_adapter",
+        "quantized_matmul",
+        "adapter",
+        "ComfyUI-OmniXPU",
+        "adapters/moss_w4a4_qkv.py",
+    ),
+    Component(
         "sparse_attention_adapter",
         "sparse_attention",
         "adapter",

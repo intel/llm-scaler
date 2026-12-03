@@ -573,3 +573,71 @@ def test_h3_vector_and_empty_keep_linear_contract(comfy_bridge, monkeypatch, sha
     with torch.no_grad():
         expected = torch.nn.functional.linear(x, model.weight.to(x.dtype).dequantize())
         assert torch.equal(model(x), expected)
+
+
+@pytest.mark.parametrize("boundary", ["default", "hook", "full_precision", "different_group", "odd_n"])
+def test_moss_shared_cr_w4a4_preserves_module_contract(comfy_bridge, monkeypatch, boundary):
+    import importlib
+    from comfy_kitchen.backends.xpu import convrot_w4a4 as cr
+
+    if not callable(cr._CONVROT_W4A4_PREPARE):
+        pytest.skip("requires prepared CR W4A4 inputs")
+    # Load adapters under a package name, just as the Omni component loader does.
+    monkeypatch.syspath_prepend(str(PATH.parents[1]))
+    moss = importlib.import_module("adapters.moss_w4a4_qkv")
+    disabled = comfy_bridge.get_disabled_quant_formats(torch.device("xpu"))
+    factory = comfy_bridge.mixed_precision_ops({}, torch.bfloat16, disabled=disabled)
+    layers = torch.nn.ModuleDict()
+    for name in ("q", "k", "v"):
+        n = 17 if boundary == "odd_n" and name == "k" else 48
+        group = 64 if boundary == "different_group" and name == "v" else 256
+        config = dict(format="convrot_w4a4", full_precision_matrix_mult=boundary == "full_precision",
+                      convrot_groupsize=group)
+        layer = factory.Linear(256, n, bias=False, device="xpu")
+        layer.load_state_dict({
+            "weight": torch.randint(-128, 128, (n, 128), device="xpu", dtype=torch.int8),
+            "weight_scale": torch.rand(n, device="xpu"),
+            "comfy_quant": torch.tensor(list(json.dumps(config).encode()), dtype=torch.uint8),
+        })
+        layers[name] = layer
+    x = torch.randn(1, 33, 256, dtype=torch.bfloat16, device="xpu")
+    if boundary == "hook":
+        layers["k"].register_forward_pre_hook(lambda _layer, args: (args[0] * 2,))
+    with torch.inference_mode():
+        expected = tuple(layer(x) for layer in layers.values())
+        groups = []
+        prepare = cr.prepare_convrot_w4a4_input
+
+        def observed(x, group):
+            groups.append(group)
+            return prepare(x, group)
+
+        monkeypatch.setattr(cr, "prepare_convrot_w4a4_input", observed)
+        actual = moss.project_qkv(layers, x)
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)
+    if boundary in ("full_precision", "hook"):
+        assert not groups
+    elif boundary == "different_group":
+        assert groups == [256, 64]
+    else:
+        assert groups == [256]
+
+
+def test_moss_custom_projection_can_own_weights_outside_weight_attribute(comfy_bridge, monkeypatch):
+    import importlib
+
+    monkeypatch.syspath_prepend(str(PATH.parents[1]))
+    moss = importlib.import_module("adapters.moss_w4a4_qkv")
+
+    class Custom(torch.nn.Module):
+        quant_format = "convrot_w4a4"
+        layout_type = "TensorCoreConvRotW4A4Layout"
+
+        def forward(self, x):
+            return x + 1
+
+    layers = torch.nn.ModuleDict({name: Custom() for name in ("q", "k", "v")})
+    x = torch.zeros(4, 8, device="xpu")
+    with torch.inference_mode():
+        assert all(torch.equal(y, x + 1) for y in moss.project_qkv(layers, x))
