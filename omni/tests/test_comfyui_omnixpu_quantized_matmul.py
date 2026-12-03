@@ -134,7 +134,7 @@ def test_actual_cr_w4a4_checkpoint_precision(comfy_bridge, monkeypatch, full_pre
     from comfy_kitchen.backends import xpu
     device = torch.device('xpu')
     if not xpu.supports_convrot_w4a4_dpas(device):
-        pytest.skip('requires the B70 CR W4A4 companion')
+        pytest.skip('requires ConvRot W4A4 DPAS on the selected XPU')
     from comfy_kitchen.backends.xpu import convrot_w4a4 as cr
     disabled = comfy_bridge.get_disabled_quant_formats(device)
     assert 'convrot_w4a4' not in disabled
@@ -167,7 +167,7 @@ def test_cr_w4a4_projections_observe_input_mutation(comfy_bridge, monkeypatch):
 
     device = torch.device('xpu')
     if not xpu.supports_convrot_w4a4_dpas(device):
-        pytest.skip('requires the B70 CR W4A4 companion')
+        pytest.skip('requires ConvRot W4A4 DPAS on the selected XPU')
     factory = comfy_bridge.mixed_precision_ops(
         {}, torch.bfloat16, disabled=comfy_bridge.get_disabled_quant_formats(device))
     layers = torch.nn.ModuleList()

@@ -1,12 +1,12 @@
 #if defined(OMNI_XPU_ARCH_BMG)
 #include <ATen/ATen.h>
+#include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/sycl.hpp>
 
-#include "device_utils.h"
 #include "kitchen_convrot_w4a4.h"
 
 namespace omni_xpu::kitchen {
@@ -265,14 +265,23 @@ at::Tensor project(sycl::queue& queue, const at::Tensor& x, const at::Tensor& w,
 }
 } // namespace
 
+bool supports_convrot_w4a4_dpas(const at::Device& device) {
+    if (!device.is_xpu())
+        return false;
+    namespace syclex = sycl::ext::oneapi::experimental;
+    const auto index = device.has_index() ? device.index() : c10::xpu::current_device();
+    const auto arch = c10::xpu::get_raw_device(index).get_info<syclex::info::device::architecture>();
+    // The BMG core wheel targets Battlemage, independent of the board's PCI ID.
+    return arch == syclex::architecture::intel_gpu_bmg_g21 || arch == syclex::architecture::intel_gpu_bmg_g31;
+}
+
 std::optional<at::Tensor> try_convrot_w4a4_dpas(const at::Tensor& x, const at::Tensor& w,
                                                 const at::Tensor& ws, const std::optional<at::Tensor>& bias) {
     if (!supports_input(x) || !supports_weight(w, ws, bias, x.device(), x.scalar_type(), x.size(1) / 2))
         return std::nullopt;
-    auto stream = c10::xpu::getCurrentXPUStream(x.get_device());
-    auto& queue = stream.queue();
-    if (device::get_device_id(queue) != device::kArcProB70)
+    if (!supports_convrot_w4a4_dpas(x.device()))
         return std::nullopt;
+    auto& queue = c10::xpu::getCurrentXPUStream(x.get_device()).queue();
     if (x.scalar_type() == at::kHalf)
         return project<sycl::half>(queue, x, w, ws, bias);
     return project<BFloat16>(queue, x, w, ws, bias);

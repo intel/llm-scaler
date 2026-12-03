@@ -45,11 +45,14 @@ def test_native_convrot_cache_release_and_rebuild():
 @pytest.mark.parametrize("rows,columns,depth", [(1, 16, 64), (97, 48, 192), (129, 400, 448)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_w4a4_projection_partial_k_blocks_and_column_strips(rows, columns, depth, dtype):
-    if not torch.xpu.is_available() or torch.xpu.get_device_properties(0).device_id != 0xE223:
-        pytest.skip("requires the B70 packed INT4 projection")
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is unavailable")
     import omni_xpu_kernel
 
     native = omni_xpu_kernel._load_extension().kitchen
+    supports = getattr(native, "supports_convrot_w4a4_dpas", None)
+    if not callable(supports) or not supports(torch.device("xpu")):
+        pytest.skip("requires a matching ConvRot W4A4 DPAS companion and device")
     rng = torch.Generator().manual_seed(42)
     a = torch.randint(-7, 8, (rows, depth), generator=rng, dtype=torch.int32)
     w = torch.randint(-8, 8, (columns, depth), generator=rng, dtype=torch.int32)
