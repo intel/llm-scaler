@@ -9,7 +9,8 @@
 #                     compiler + torch 2.14.0+xpu build venv.  NOT shipped.
 #   *-build         : one native wheel per stage; independent stages build in parallel.
 #   *-wheel, wheels : export targets (`--output type=local,dest=...`).
-#   runtime-lock    : resolves docker/runtime-requirements.txt (no compilation).
+#   runtime-lock    : resolves the hash-pinned runtime lock from
+#                     docker/runtime_requirements.in (no compilation).
 #   runtime         : torch 2.14.0+xpu + GPU UMD driver in /opt/venv.  Shipped.
 #
 # vLLM v0.26.0 requires separately built Rust extensions. The Intel PyTorch
@@ -321,6 +322,27 @@ COPY --from=kvweave-build /out/*.whl /
 FROM scratch AS lmcache-wheel
 COPY --from=lmcache-build /out/*.whl /
 
+# =========================================================================
+# runtime-lock -- resolve the runtime lock from docker/runtime_requirements.in
+# at build time; the image, the wheel manifest and the `wheels` export use it.
+# Export it with `--target runtime-lock-export --output type=local,dest=<dir>`.
+# =========================================================================
+FROM python-base AS runtime-lock
+ARG LOCK_COMPILE_ARGS=
+WORKDIR /lock
+COPY ./docker/runtime_requirements.in /lock/
+COPY --from=vllm-source /src/vllm/requirements /lock/vllm-requirements
+RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
+    set -eo pipefail && \
+    cp /opt/intel-runtime.overrides.txt /lock/ && \
+    sed -i '/^vllm_xpu_kernels @ /d' vllm-requirements/xpu.txt && \
+    uv pip compile runtime_requirements.in \
+        --python "${PYTHON_VERSION}" --only-binary :all: --generate-hashes \
+        --no-header --output-file runtime-requirements.txt ${LOCK_COMPILE_ARGS}
+
+FROM scratch AS runtime-lock-export
+COPY --from=runtime-lock /lock/runtime-requirements.txt /
+
 # Inputs that determine the wheel set; recorded in, and checked against, manifest.json.
 FROM python-base AS build-inputs
 ARG VLLM_VERSION
@@ -329,7 +351,8 @@ ARG ONEDNN_COMMIT
 ARG KVWEAVE_COMMIT
 ARG LMCACHE_COMMIT
 ARG ESIMD_TORCH_XPU_ARCH_LIST
-COPY ./docker/wheel_manifest.py ./docker/runtime-requirements.txt /opt/build-inputs/
+COPY ./docker/wheel_manifest.py /opt/build-inputs/
+COPY --from=runtime-lock /lock/runtime-requirements.txt /opt/build-inputs/
 COPY ./patches/vllm_for_multi_arc.patch ./patches/gemma4_graph_scalar.patch \
      ./patches/xpu_memory_accounting.patch ./patches/xpu_allreduce_functional.patch \
      ./patches/vllm_mtp_accepted_count_ownership.patch ./patches/vllm_xpu_kernels.patch \
@@ -361,27 +384,6 @@ RUN uv run --no-project --python "${PYTHON_VERSION}" /opt/build-inputs/wheel_man
 # All five wheels, their manifest and the runtime lock they were built for.
 FROM scratch AS wheels
 COPY --from=wheels-manifest /wheels/ /
-COPY ./docker/runtime-requirements.txt /
-
-# =========================================================================
-# runtime-lock -- resolve docker/runtime-requirements.txt (see
-# docker/compile_runtime_requirements.sh); not used by image builds
-# =========================================================================
-FROM python-base AS runtime-lock
-ARG LOCK_COMPILE_ARGS=
-WORKDIR /lock
-COPY ./docker/runtime_requirements.in ./docker/runtime-requirements.txt /lock/
-COPY --from=vllm-source /src/vllm/requirements /lock/vllm-requirements
-RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
-    set -eo pipefail && \
-    cp /opt/intel-runtime.overrides.txt /lock/ && \
-    sed -i '/^vllm_xpu_kernels @ /d' vllm-requirements/xpu.txt && \
-    uv pip compile runtime_requirements.in \
-        --python "${PYTHON_VERSION}" --only-binary :all: --generate-hashes \
-        --custom-compile-command 'bash docker/compile_runtime_requirements.sh' \
-        --output-file runtime-requirements.txt ${LOCK_COMPILE_ARGS}
-
-FROM scratch AS runtime-lock-export
 COPY --from=runtime-lock /lock/runtime-requirements.txt /
 
 # =========================================================================
@@ -422,7 +424,7 @@ COPY --from=esimd-source /src/custom-esimd-kernels-vllm ./custom-esimd-kernels-v
 COPY ./docker/check_runtime_dependencies.py ./docker/check_runtime_observability.py \
      ./docker/wheel_manifest.py /opt/runtime-checks/
 COPY --from=build-inputs /build-inputs.json /opt/runtime-checks/
-COPY ./docker/runtime-requirements.txt /opt/
+COPY --from=runtime-lock /lock/runtime-requirements.txt /opt/
 # Later installs into the image keep the locked runtime versions.
 RUN sed -n -E 's/^([A-Za-z0-9_.-]+[=<>!~]+[^ ]+).*/\1/p' \
         /opt/runtime-xpu.constraints.txt /opt/runtime-requirements.txt \

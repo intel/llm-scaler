@@ -3,8 +3,8 @@
 # Every distribution installed into the runtime venv, except the five native
 # wheels built by docker/Dockerfile (installed with --no-deps). Versions of the
 # shared XPU stack come from runtime-xpu.constraints.txt and
-# intel-runtime.overrides.txt. Regenerate the lock with
-# docker/compile_runtime_requirements.sh; do not edit transitive pins by hand.
+# intel-runtime.overrides.txt. The runtime-lock stage of docker/Dockerfile
+# resolves the hash-pinned lock from this file at build time.
 
 # Installers kept in the venv.
 pip

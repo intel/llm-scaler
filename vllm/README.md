@@ -1578,22 +1578,22 @@ architecture solely based on the model directory name.
 
 #### Build and start a container
 
-The runtime installs its Python dependencies from
-`docker/runtime-requirements.txt`, a generated, hash-verified lock resolved
-in one pass for vLLM, LMCache's MP, filesystem and observability profile, and
-the serving extras listed in `docker/runtime_requirements.in`.
+The runtime installs its Python dependencies from a hash-verified lock that
+the `runtime-lock` build stage resolves in one pass for vLLM, LMCache's MP,
+filesystem and observability profile, and the serving extras listed in
+`docker/runtime_requirements.in`. The lock is not checked in.
 `docker/runtime-xpu.constraints.txt` protects torch/triton-xpu/transformers and
-the shared NumPy and OpenTelemetry versions during that resolution. Do not
-edit transitive pins by hand. Regenerate from `vllm/` with Docker Buildx:
+the shared NumPy and OpenTelemetry versions during that resolution. To inspect
+the lock a build will use, export it from `vllm/` with Docker Buildx:
 
 ```bash
-bash docker/compile_runtime_requirements.sh
-# Deliberately refresh compatible transitive versions:
-bash docker/compile_runtime_requirements.sh --upgrade
+docker buildx build -f docker/Dockerfile --target runtime-lock-export \
+  --output type=local,dest=/tmp/runtime-lock .
 ```
 
 The lock targets Python 3.12 / Linux x86_64 and the source revisions in the
-Dockerfile. Re-run resolution and image validation when those change.
+Dockerfile. BuildKit caches the resolution until its inputs change; build with
+`--no-cache-filter runtime-lock` to pick up newer compatible releases.
 The build checks the complete installed environment and fails on missing
 or conflicting requirements.
 Only exact, documented XPU metadata gaps are exempt: system oneCCL replaces
