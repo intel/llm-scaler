@@ -103,73 +103,123 @@ void pack_rows_cached(sycl::queue& queue, const T* x, uint8_t* packed, float* sc
 }
 
 template <class T>
-void project_grouped(sycl::queue& queue, const uint32_t* act, const uint32_t* weight, const float* act_scale,
-             const float* weight_scale, const T* bias, T* out, int rows, int columns, int depth) {
-    constexpr int blocks_m = 4, blocks_n = 2;
-    const int row_tiles = (rows + 31) / 32, col_tiles = (columns + 31) / 32;
-    queue.parallel_for(
-        sycl::range<2>(row_tiles, col_tiles), [=](sycl::id<2> tile) SYCL_ESIMD_KERNEL {
+void project_k128_panels(sycl::queue& queue, const uint32_t* act, const uint32_t* weight, const float* act_scale,
+                  const float* weight_scale, const T* bias, T* out, int rows, int columns, int depth) {
+    constexpr int tile_size = 32;
+    const int row_tiles = (rows + tile_size - 1) / tile_size;
+    const int col_tiles = (columns + tile_size - 1) / tile_size;
+
+    constexpr int strip_tiles = 12;
+    auto enqueue = [&]<int row_group, bool use_surface>() {
+        queue.parallel_for(sycl::range<2>(row_tiles, col_tiles), [=](sycl::id<2> tile) SYCL_ESIMD_KERNEL {
 #pragma clang fp reassociate(off) contract(off)
-            // Traverse up to eight M tiles per N tile so neighboring work items reuse weights.
-            const int first = int(tile[0] / 8) * 8;
-            const int count = row_tiles - first < 8 ? row_tiles - first : 8;
-            const int local = int(tile[0] % 8) * col_tiles + int(tile[1]);
-            const int row0 = (first + local % count) * 32, col0 = (local / count) * 32;
-            simd<int, 128> accum[blocks_m][blocks_n];
+            int row_tile = int(tile[0]), col_tile = int(tile[1]);
+            if constexpr (use_surface) {
+                // Keep a strip of packed weights live across adjacent groups of rows.
+                const int linear = row_tile * col_tiles + col_tile;
+                const int strip = linear / (row_tiles * strip_tiles) * strip_tiles;
+                const int width = col_tiles - strip < strip_tiles ? col_tiles - strip : strip_tiles;
+                const int offset = linear - strip * row_tiles;
+                const int group = offset / (row_group * width) * row_group;
+                const int height = row_tiles - group < row_group ? row_tiles - group : row_group;
+                const int local = offset - group * width;
+                row_tile = group + local % height;
+                col_tile = strip + local / height;
+            }
+            const int row = row_tile * tile_size, col = col_tile * tile_size;
+
+            simd<int, 128> accum[4][2];
 #pragma unroll
-            for (int i = 0; i < blocks_m; ++i) {
+            for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                for (int j = 0; j < blocks_n; ++j)
+                for (int j = 0; j < 2; ++j)
                     accum[i][j] = 0;
             }
-            // 2D reads zero-fill rows beyond the surface, including the last M/N tile.
+
+            // A dword holds eight INT4 values. A 2D message loads two adjacent K64
+            // blocks for 16 rows. Out-of-surface reads zero-fill partial M, N and K tiles.
             const int pitch = depth / 2 - 1;
-            for (int k = 0; k < depth / 8; k += 8) {
-                simd<uint32_t, 128> weights[blocks_n];
+#pragma unroll 1
+            for (int kt = 0; kt < depth / 64; kt += 2) {
+                simd<uint32_t, 256> weights[2];
 #pragma unroll
-                for (int j = 0; j < blocks_n; ++j)
-                    weights[j] = mem::lsc_load_2d<uint32_t, 8, 16, 1, true>(weight, pitch, columns - 1, pitch,
-                                                                            k, col0 + j * 16);
+                for (int part = 0; part < 2; ++part) {
 #pragma unroll
-                for (int i = 0; i < blocks_m; ++i) {
-                    auto activations =
-                        mem::lsc_load_2d<uint32_t, 8, 8>(act, pitch, rows - 1, pitch, k, row0 + i * 8);
-#pragma unroll
-                    for (int j = 0; j < blocks_n; ++j)
-                        accum[i][j] =
-                            es::xmx::dpas<8, 8, int, int, uint32_t, uint32_t, Precision::s4, Precision::s4>(
-                                accum[i][j], weights[j], activations);
+                    for (int j = 0; j < 2; ++j)
+                        weights[j].template select<128, 1>(part * 128) =
+                            mem::lsc_load_2d<uint32_t, 8, 16, 1, true>(
+                                weight, pitch, columns - 1, pitch, (kt + part) * 8, col + j * 16);
                 }
-            }
 #pragma unroll
-            for (int j = 0; j < blocks_n; ++j) {
-                const int col = col0 + j * 16;
-                if (col >= columns)
-                    continue;
-                simd<float, 16> scale;
-                scale.copy_from(weight_scale + col);
-                simd<T, 16> addend = 0;
-                if (bias)
-                    addend.copy_from(bias + col);
+                for (int pair = 0; pair < 2; ++pair) {
+                    auto activations = mem::lsc_load_2d<uint32_t, 8, 16, 2>(
+                        act, pitch, rows - 1, pitch, kt * 8, row + pair * 16);
 #pragma unroll
-                for (int i = 0; i < blocks_m; ++i) {
+                    for (int part = 0; part < 2; ++part) {
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        int row = row0 + i * 8 + r;
-                        if (row < rows) {
-                            simd<float, 16> raw = accum[i][j].template select<16, 1>(r * 16);
-                            // Native vector multiplication keeps both operations in this strict FP scope;
-                            // ESIMD's overloaded multiply may reassociate them across the output cast.
-                            simd<float, 16> scaled(raw.data() * act_scale[row]);
-                            simd<T, 16> result = simd<float, 16>(scaled.data() * scale.data());
-                            if (bias)
-                                result = simd<float, 16>(result) + simd<float, 16>(addend);
-                            result.copy_to(out + int64_t(row) * columns + col);
+                        for (int half = 0; half < 2; ++half) {
+                            simd<uint32_t, 64> a = activations.template select<64, 1>((part * 2 + half) * 64);
+                            const int i = pair * 2 + half;
+#pragma unroll
+                            for (int j = 0; j < 2; ++j) {
+                                simd<uint32_t, 128> w = weights[j].template select<128, 1>(part * 128);
+                                accum[i][j] = es::xmx::dpas<8, 8, int, int, uint32_t, uint32_t,
+                                                            Precision::s4, Precision::s4>(accum[i][j], w, a);
+                            }
                         }
                     }
                 }
             }
+
+            simd<float, tile_size> scales = 0;
+            if (row + tile_size <= rows)
+                scales.copy_from(act_scale + row);
+            else {
+#pragma unroll
+                for (int r = 0; r < tile_size; ++r)
+                    if (row + r < rows)
+                        scales[r] = act_scale[row + r];
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int n = col + j * 16;
+                if (n >= columns)
+                    continue;
+                simd<float, 16> ws;
+                ws.copy_from(weight_scale + n);
+                simd<T, 16> bias_values = 0;
+                if (bias)
+                    bias_values.copy_from(bias + n);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    simd<T, 128> result;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        simd<float, 16> raw = accum[i][j].template select<16, 1>(r * 16);
+                        // Round to the activation dtype before bias, as in Kitchen.
+                        simd<float, 16> scaled(raw.data() * float(scales[i * 8 + r]));
+                        simd<T, 16> values = simd<float, 16>(scaled.data() * ws.data());
+                        if (bias)
+                            values = simd<float, 16>(values) + simd<float, 16>(bias_values);
+                        if constexpr (use_surface)
+                            result.template select<16, 1>(r * 16) = values;
+                        else if (row + i * 8 + r < rows)
+                            values.copy_to(out + int64_t(row + i * 8 + r) * columns + n);
+                    }
+                    if constexpr (use_surface)
+                        mem::lsc_store_2d<uint16_t, 16, 8>(reinterpret_cast<uint16_t*>(out), columns * 2 - 1,
+                            rows - 1, columns * 2 - 1, n, row + i * 8, result.template bit_cast_view<uint16_t>().read());
+                }
+            }
         });
+    };
+    // The fast path uses a 32-bit tile index and a 24-bit output byte pitch.
+    if (int64_t(row_tiles) * col_tiles > INT32_MAX || columns > (1 << 23))
+        enqueue.template operator()<1, false>();
+    else if (columns > depth)
+        enqueue.template operator()<4, true>();
+    else
+        enqueue.template operator()<3, true>();
 }
 
 bool supports_input(const at::Tensor& x) {
@@ -213,7 +263,7 @@ template <class T>
 at::Tensor project_input(sycl::queue& queue, const PreparedW4A4& a, const at::Tensor& w,
                          const at::Tensor& ws, const std::optional<at::Tensor>& bias) {
     auto out = at::empty({a.packed.size(0), w.size(0)}, a.packed.options().dtype(a.dtype));
-    project_grouped(queue, static_cast<const uint32_t*>(a.packed.const_data_ptr()),
+    project_k128_panels(queue, static_cast<const uint32_t*>(a.packed.const_data_ptr()),
             static_cast<const uint32_t*>(w.const_data_ptr()), a.scales.const_data_ptr<float>(),
             ws.const_data_ptr<float>(), bias ? static_cast<const T*>(bias->const_data_ptr()) : nullptr,
             static_cast<T*>(out.data_ptr()), a.packed.size(0), w.size(0), a.packed.size(1) * 2);
