@@ -23,7 +23,7 @@ triton-xpu
 -r vllm-requirements/xpu.txt
 
 # Serving extras.
-transformers==5.8.0
+transformers==5.10.4
 accelerate
 hf_transfer
 modelscope!=1.15.0
@@ -36,7 +36,7 @@ bigdl-core==2.4.0b2
 # LMCache MP / filesystem / observability profile. The LMCache wheel itself
 # declares CUDA, Redis and cloud-storage backends that are not enabled here.
 aiofiles
-aiohttp>=3.13.3
+aiohttp>=3.14.4
 blake3
 fastapi>=0.133.0,<0.137.0
 httpx
