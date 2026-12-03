@@ -1450,7 +1450,7 @@ You can profile performance by tuning `num_speculative_tokens` from 2 to 5. Adju
 
 ### 3.7 How to Run Muse Glimmer 30B
 
-Transformers version 5.8.0 does not support running Glimmer-based multimodal tasks; you need to install version 5.15.0 to use multimodal or use the flag --limit-mm-per-prompt '{"image": 0, "video": 0}' to run it with language-only.
+Transformers version 5.10.4 does not support running Glimmer-based multimodal tasks; you need to install version 5.15.0 to use multimodal or use the flag --limit-mm-per-prompt '{"image": 0, "video": 0}' to run it with language-only.
 And the current Muse-Glimmer chat template always enables reasoning and ignores the `enable_thinking` option. When the server is started with `--reasoning-parser muse_glimmer`, reasoning is omitted from responses by default (`include_reasoning=false`). Set `include_reasoning=true` in the request to return it in `message.reasoning`.
 
 Reasoning tokens count toward the request's output-token budget. If
@@ -1578,22 +1578,22 @@ architecture solely based on the model directory name.
 
 #### Build and start a container
 
-The runtime installs its Python dependencies from
-`docker/runtime-requirements.txt`, a generated, hash-verified lock resolved
-in one pass for vLLM, LMCache's MP, filesystem and observability profile, and
-the serving extras listed in `docker/runtime_requirements.in`.
+The runtime installs its Python dependencies from a hash-verified lock that
+the `runtime-lock` build stage resolves in one pass for vLLM, LMCache's MP,
+filesystem and observability profile, and the serving extras listed in
+`docker/runtime_requirements.in`. The lock is not checked in.
 `docker/runtime-xpu.constraints.txt` protects torch/triton-xpu/transformers and
-the shared NumPy and OpenTelemetry versions during that resolution. Do not
-edit transitive pins by hand. Regenerate from `vllm/` with Docker Buildx:
+the shared NumPy and OpenTelemetry versions during that resolution. To inspect
+the lock a build will use, export it from `vllm/` with Docker Buildx:
 
 ```bash
-bash docker/compile_runtime_requirements.sh
-# Deliberately refresh compatible transitive versions:
-bash docker/compile_runtime_requirements.sh --upgrade
+docker buildx build -f docker/Dockerfile --target runtime-lock-export \
+  --output type=local,dest=/tmp/runtime-lock .
 ```
 
 The lock targets Python 3.12 / Linux x86_64 and the source revisions in the
-Dockerfile. Re-run resolution and image validation when those change.
+Dockerfile. BuildKit caches the resolution until its inputs change; build with
+`--no-cache-filter runtime-lock` to pick up newer compatible releases.
 The build checks the complete installed environment and fails on missing
 or conflicting requirements.
 Only exact, documented XPU metadata gaps are exempt: system oneCCL replaces
