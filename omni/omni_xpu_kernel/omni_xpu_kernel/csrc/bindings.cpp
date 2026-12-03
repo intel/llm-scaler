@@ -817,8 +817,9 @@ PYBIND11_MODULE(_C, m) {
         py::arg("x_int8"), py::arg("x_scale"), py::arg("weight"),
         py::arg("weight_scale"), py::arg("bias") = py::none(),
         py::arg("out_dtype_code") = 2);
+    int8.attr("packed_w4a8_bits") = py::make_tuple(3, 4, 5);
     int8.def("w4a8_linear_prequantized", &omni_xpu::int8_ops::w4a8_linear_prequantized,
-        "Grouped packed W4A8 linear without a materialized INT8 weight.\n"
+        "Grouped packed W3/W4/W5 linear without a materialized INT8 weight.\n"
         "Decode each weight onto the INT8 grid before integer dot products.",
         py::arg("input"), py::arg("x_scale"), py::arg("packed"),
         py::arg("relative_scale"), py::arg("channel_scale"),

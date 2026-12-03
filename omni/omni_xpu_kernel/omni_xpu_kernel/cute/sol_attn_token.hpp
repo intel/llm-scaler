@@ -25,7 +25,7 @@ std::vector<at::Tensor> token_scan(
   };
   check(qs,at::kFloat,{B,H,NG}); check(refs,at::kFloat,{B,H,NG}); check(ks,at::kFloat,{B,H,T});
   check(common,at::kByte,{B,H,NG,N});
-  TORCH_CHECK(NG==(N+1)/2 && std::isfinite(scale),"Sol token groups or scale mismatch");
+  TORCH_CHECK(NG<=(N+1)/2 && std::isfinite(scale),"Sol token groups or scale mismatch");
   if constexpr (WriteTail) {
     check(cutoff,at::kInt,{B,H,NG});
     TORCH_CHECK(v.device()==q.device() && v.scalar_type()==at::kChar && v.sizes()==k.sizes() && v.stride(3)==1,

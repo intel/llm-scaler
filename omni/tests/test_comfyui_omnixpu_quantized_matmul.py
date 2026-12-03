@@ -73,6 +73,16 @@ def test_w4_bridge_requires_packed_companion_and_selected_backend(device, backen
     assert 'asym_w4a8_int8' in upstream
 
 
+@pytest.mark.parametrize("enabled", [(), (3,), (5,), (3, 5)])
+def test_bridge_enables_only_packed_widths_supported_by_provider(monkeypatch, enabled):
+    registry = SimpleNamespace(is_available=lambda _: True, get_capable_backend=lambda _: "xpu")
+    monkeypatch.setattr(adapter, "_kitchen_supports_packed_bits", lambda bits: bits in enabled)
+    disabled = {"w3a8_int8", "w5a8_int8", "w6a8_int8"}
+    wrapped = adapter._wrap(lambda device=None: disabled, lambda: torch.device("xpu"),
+                            registry, RuntimeError, lambda: True)
+    assert wrapped() == disabled - {f"w{bits}a8_int8" for bits in enabled}
+
+
 @pytest.fixture(scope='module')
 def comfy_ops():
     pytest.importorskip('comfy')
@@ -171,26 +181,29 @@ def test_actual_weight_patch_preserves_comfy_full_precision_path(comfy_bridge, m
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize('bits,fmt', [(4,'asym_w4a8_int8'), (3,'w3a8_int8'), (5,'w5a8_int8')])
 @pytest.mark.parametrize('full_precision', [False, True])
 @pytest.mark.parametrize('rows', [1, 3, 9])
 @torch.inference_mode()
-def test_actual_comfy_w4_loader_and_packed_dispatch(comfy_bridge, monkeypatch, full_precision, rows):
+def test_actual_comfy_w4_loader_and_packed_dispatch(comfy_bridge, monkeypatch, full_precision, rows, bits, fmt):
     import comfy_kitchen as ck
     from omni_xpu_kernel import int8
 
     ops = comfy_bridge
-    assert 'asym_w4a8_int8' not in ops.get_disabled_quant_formats(torch.device('xpu'))
+    if bits != 4 and fmt not in getattr(ops, '_GROUPED_INT8_FORMATS', {}):
+        pytest.skip(f'installed ComfyUI does not recognize {fmt}')
+    assert fmt not in ops.get_disabled_quant_formats(torch.device('xpu'))
     width, output, group, rotation = 256, 96, 16, 64
     klass = ops.mixed_precision_ops({}, torch.bfloat16,
         disabled=ops.get_disabled_quant_formats(torch.device('xpu')))
     model = klass.Linear(width, output, bias=False, device='xpu')
-    config = {'format': 'asym_w4a8_int8', 'group_size': group,
+    config = {'format': fmt, 'group_size': group,
               'convrot_groupsize': rotation, 'full_precision_matrix_mult': full_precision}
     model.load_state_dict({
-        'weight': torch.randint(-128, 128, (output, width // 2), device='xpu', dtype=torch.int8),
+        'weight': torch.randint(-128, 128, (output, width * bits // 8), device='xpu', dtype=torch.int8),
         'weight_s_rel': torch.full((output, width // group), 4., device='xpu').to(torch.float8_e4m3fn),
         'weight_s_channel': torch.full((output,), .0025, device='xpu'),
-        'weight_codebook': torch.linspace(-7, 7, 16, device='xpu'),
+        **({'weight_codebook': torch.linspace(-7, 7, 1 << bits, device='xpu')} if bits != 5 else {}),
         'comfy_quant': torch.tensor(list(json.dumps(config).encode()), dtype=torch.uint8),
     })
     model.requires_grad_(False)
@@ -210,9 +223,15 @@ def test_actual_comfy_w4_loader_and_packed_dispatch(comfy_bridge, monkeypatch, f
         h = _build_hadamard(rotation, device=x.device, dtype=x.dtype)
         codes, scales = quantize_and_rotate_rowwise(x, h, rotation)
         packed = weight._qdata.to(torch.int32)
-        indices = torch.stack((packed & 15, (packed >> 4) & 15), dim=-1).flatten(-2)
-        decoded = (params.codebook[indices.long()].float()
-                   * params.scale.float().repeat_interleave(group, dim=-1))
+        col = torch.arange(width, device=x.device)
+        low_bits = 2 if bits == 3 else 4
+        per_byte = 8 // low_bits
+        indices = (packed[:,col // per_byte] >> (low_bits * (col % per_byte))) & ((1 << low_bits) - 1)
+        if bits != 4:
+            high = (packed[:, width // per_byte + col // 8] >> (col % 8)) & 1
+            indices |= high << low_bits
+        values = indices.float() - 16 if bits == 5 else params.codebook[indices.long()].float()
+        decoded = values * params.scale.float().repeat_interleave(group, dim=-1)
         decoded = decoded.round().clamp(-127, 127)
         # K=256 keeps every integer dot exact in FP32 for these INT8 operands.
         accumulators = codes.reshape(-1, width).float() @ decoded.t()

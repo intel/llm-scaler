@@ -122,32 +122,32 @@ std::vector<at::Tensor> pooled_routes(
     const at::Tensor& scores, const at::Tensor& threshold,
     const at::Tensor& v_sum, const at::Tensor& v_scale, const at::Tensor& block_len,
     int64_t tokens, int64_t sink_start, int64_t sink_end,
-    int64_t sink_q_start, int64_t sink_q_end, int64_t topk, bool tail, bool token_groups) {
+    int64_t sink_q_start, int64_t sink_q_end, int64_t topk, bool tail, bool token_groups, int64_t q_offset) {
   TORCH_CHECK(scores.device().is_xpu() && scores.dim() == 4 &&
       scores.scalar_type() == at::kFloat && scores.is_contiguous(),
-      "Sol pooled scores must be contiguous FP32 [B,H,N,N] on XPU");
-  const int64_t B = scores.size(0), H = scores.size(1), N = scores.size(2), BH = B*H;
-  TORCH_CHECK(B > 0 && H > 0 && tokens > 0 && N == (tokens+63)/64 && scores.size(3) == N,
+      "Sol pooled scores must be contiguous FP32 [B,H,NQ,NK] on XPU");
+  const int64_t B = scores.size(0), H = scores.size(1), N = scores.size(3), nq = scores.size(2), BH = B*H;
+  TORCH_CHECK(B > 0 && H > 0 && tokens > 0 && N == (tokens+63)/64 && nq > 0 && nq <= N && q_offset >= 0 && q_offset <= tokens - (nq-1)*64-1,
       "Sol pooled scores must match the nonempty token/block dimensions");
   auto check = [&](const at::Tensor& x, at::ScalarType dtype, at::IntArrayRef sizes) {
     TORCH_CHECK(x.device() == scores.device() && x.scalar_type() == dtype &&
         x.is_contiguous() && x.sizes() == sizes, "Sol pooled summary contract mismatch");
   };
-  check(threshold, at::kFloat, {B,H,N});
+  check(threshold, at::kFloat, {B,H,nq});
   check(v_sum, at::kBFloat16, {B,H,N,128});
   check(v_scale, at::kFloat, {B,H,128});
   TORCH_CHECK(block_len.device() == scores.device() && block_len.scalar_type() == at::kInt &&
       block_len.is_contiguous() && (block_len.numel() == 0 || block_len.sizes() == at::IntArrayRef({N})),
       "Sol pooled block_len must be empty or contiguous int32 [N] on the input XPU");
   TORCH_CHECK(0 <= sink_start && sink_start <= sink_end && sink_end <= N &&
-      0 <= sink_q_start && sink_q_start <= sink_q_end && sink_q_end <= N,
+      0 <= sink_q_start && sink_q_start <= sink_q_end && sink_q_end <= nq,
       "Sol sink ranges must lie inside the block count");
   TORCH_CHECK(topk == -1 || (topk >= 0 && topk <= std::max(int64_t(0),N-(sink_end-sink_start)-1)),
       "Sol top-k count exceeds the non-sink block budget");
   auto routes = at::empty(scores.sizes(), scores.options().dtype(at::kByte));
-  auto state = at::empty({B,H,N,130}, scores.options());
-  auto refs = at::empty({B,H,N}, scores.options());
-  auto common = at::empty({B,H,(N+1)/2,N}, routes.options());
+  auto state = at::empty({B,H,nq,130}, scores.options());
+  auto refs = at::empty({B,H,nq}, scores.options());
+  auto common = at::empty({B,H,(nq+1)/2,N}, routes.options());
   const auto* sp = scores.data_ptr<float>(); const auto* tp = threshold.data_ptr<float>();
   const auto* vp = reinterpret_cast<const bf16*>(v_sum.data_ptr());
   const auto* vsp = v_scale.data_ptr<float>();
@@ -163,9 +163,9 @@ std::vector<at::Tensor> pooled_routes(
   queue.submit([&](sycl::handler& cgh) {
     sycl::local_accessor<float,1> sorted(sycl::range<1>(padded),cgh);
     cgh.parallel_for<SolPreparedRouteKernel>(
-        sycl::nd_range<1>(sycl::range<1>(BH*N*kWorkGroup),sycl::range<1>(kWorkGroup)),
+        sycl::nd_range<1>(sycl::range<1>(BH*nq*kWorkGroup),sycl::range<1>(kWorkGroup)),
         [=](sycl::nd_item<1> item) {
-      const int64_t row = item.get_group_linear_id(), q = row % N, lane = item.get_local_linear_id();
+      const int64_t row = item.get_group_linear_id(), q = row % nq, lane = item.get_local_linear_id();
       float thr = tp[row];
       if (topk >= 0) {
         for (int64_t j = lane; j < padded; j += kWorkGroup) sorted[j] =
@@ -177,7 +177,7 @@ std::vector<at::Tensor> pooled_routes(
       }
       const bool qsink = q >= sink_q_start && q < sink_q_end;
       for (int64_t j = lane; j < N; j += kWorkGroup) rp[row*N+j] = uint8_t(
-          qsink || (j >= sink_start && j < sink_end) || sycl::abs(q-j) <= 1 || sp[row*N+j] >= thr);
+          qsink || (j >= sink_start && j < sink_end) || (j >= q + q_offset/64 - 1 && j <= q + q_offset/64 + 1 + (q_offset%64 != 0)) || sp[row*N+j] >= thr);
     });
   });
   if (!tail && !token_groups) {
@@ -202,13 +202,13 @@ std::vector<at::Tensor> pooled_routes(
           hp[bh*128+d] = numerator/vsp[bh*128+d];
         });
       });
-      const int64_t values = BH*N*128, common_values = BH*((N+1)/2)*N;
+      const int64_t values = BH*nq*128, common_values = BH*((nq+1)/2)*N;
       queue.parallel_for<SolDisabledTailFillKernel>(
           sycl::range<1>(std::max(values,common_values)),[=](sycl::id<1> index) {
         const int64_t i = index[0];
         if (i < values) {
           const int64_t row = i/128, d = i%128;
-          op[row*130+2+d] = hp[(row/N)*128+d];
+          op[row*130+2+d] = hp[(row/nq)*128+d];
           if (d == 0) {
             op[row*130] = -INFINITY;
             op[row*130+1] = 0.0f;
@@ -223,17 +223,17 @@ std::vector<at::Tensor> pooled_routes(
   queue.submit([&](sycl::handler& cgh) {
     sycl::local_accessor<bf16,1> probs(sycl::range<1>(N),cgh);
     cgh.parallel_for<SolPreparedTailKernel>(
-        sycl::nd_range<1>(sycl::range<1>(BH*N*kWorkGroup),sycl::range<1>(kWorkGroup)),
+        sycl::nd_range<1>(sycl::range<1>(BH*nq*kWorkGroup),sycl::range<1>(kWorkGroup)),
         [=](sycl::nd_item<1> item) {
-      const int64_t row = item.get_group_linear_id(), q = row % N, bh = row / N;
+      const int64_t row = item.get_group_linear_id(), q = row % nq, bh = row / nq;
       const int64_t lane = item.get_local_linear_id(), peer = q ^ 1;
       auto shared_candidate = [&](int64_t j) {
-        return rp[row*N+j] == 0 && (peer >= N || rp[(bh*N+peer)*N+j] == 0);
+        return rp[row*N+j] == 0 && (peer >= nq || rp[(bh*nq+peer)*N+j] == 0);
       };
       float maximum = -INFINITY, reference = -INFINITY;
       for (int64_t j = lane; j < N; j += kWorkGroup) {
         const bool shared = token_groups && shared_candidate(j);
-        if ((q & 1) == 0) cp[(bh*((N+1)/2)+q/2)*N+j] = uint8_t(shared);
+        if ((q & 1) == 0) cp[(bh*((nq+1)/2)+q/2)*N+j] = uint8_t(shared);
         if (shared) reference = sycl::fmax(reference,sp[row*N+j]);
         if (tail && rp[row*N+j] == 0 && !shared) maximum = sycl::fmax(maximum,sp[row*N+j]);
       }

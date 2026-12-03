@@ -33,9 +33,10 @@ override Kitchen's constraints and fallback policy.
 ComfyUI's quantized-format eligibility recognizes `int8_tensorwise` when the
 active Kitchen XPU backend provides its native INT8 and ConvRot operations.
 It also recognizes `asym_w4a8_int8` when Kitchen selects its XPU W4A8 backend
-and the companion exports packed W4A8 decode. Model requests for full-precision
-matrix multiplication still apply. Other
-quantized formats retain ComfyUI's own eligibility decisions.
+and the companion exports packed W4A8 decode. ComfyUI versions with
+`w3a8_int8` and `w5a8_int8` loaders enable each format when the active Kitchen
+provider and its companion support the corresponding packed width. Explicit
+full-precision matrix multiplication settings take precedence.
 
 ## Install
 

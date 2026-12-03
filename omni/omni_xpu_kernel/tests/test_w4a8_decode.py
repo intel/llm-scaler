@@ -108,3 +108,29 @@ def test_packed_rows_allow_unaligned_contiguous_storage():
         shifted(x), torch.ones(8, device="xpu"), shifted(packed), scales.to("xpu"),
         torch.ones(13, device="xpu"), codebook.to("xpu"), group_size=16, out_dtype=torch.float32)
     assert torch.equal(actual.cpu(), expected.float())
+
+
+@pytest.mark.parametrize("bits", [3, 5])
+@pytest.mark.parametrize("rows", [1, 2, 3, 5, 8])
+@pytest.mark.parametrize("scale_dtype", [torch.float8_e4m3fn, torch.float32])
+def test_multiplane_packed_linear(bits, rows, scale_dtype):
+    width, columns, group = 256, 19, 32
+    gen = torch.Generator().manual_seed(331 + rows + bits)
+    codes = torch.randint(1 << bits, (columns, width), generator=gen)
+    low_bits = 2 if bits == 3 else 4
+    def plane(values, field):
+        group_width = 8 // field
+        values = values.reshape(columns, -1, group_width) & ((1 << field) - 1)
+        return (values << (torch.arange(group_width) * field)).sum(-1).to(torch.int8)
+    packed = torch.cat((plane(codes, low_bits), plane(codes >> low_bits, 1)), dim=1)
+    table = torch.linspace(-1.5, 1.5, 8) if bits == 3 else None
+    scales = (torch.rand(columns, width // group, generator=gen) * 40).to(scale_dtype)
+    levels = table[codes] if bits == 3 else (codes - 16).float()
+    weight = (levels.view(columns, -1, group) * scales.float().unsqueeze(-1)).round().clamp(-127,127)
+    x = torch.randint(-127,128,(rows,width),dtype=torch.int8,generator=gen)
+    expected = (x.long() @ weight.view(columns,width).long().T).float()
+    result = int8.w4a8_linear_prequantized(
+        x.to("xpu"), torch.ones(rows,device="xpu"), packed.to("xpu"), scales.to("xpu"),
+        torch.ones(columns,device="xpu"), codebook=table.to("xpu") if table is not None else None,
+        group_size=group, out_dtype=torch.float32)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)

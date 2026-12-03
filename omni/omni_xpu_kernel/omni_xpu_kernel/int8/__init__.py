@@ -1394,7 +1394,15 @@ def int8_linear_prequantized(
 def supports_w4a8_linear_prequantized() -> bool:
     """Whether the loaded core can consume grouped packed W4 weights directly."""
     native = _get_native()
-    return native is not None and hasattr(native, "w4a8_linear_prequantized")
+    return callable(getattr(native, "w4a8_linear_prequantized", None))
+
+
+def supports_w4a8_packed_bits(bits: int) -> bool:
+    """Bit widths consumed directly by the loaded packed linear kernel."""
+    native = _get_native()
+    return callable(getattr(native, "w4a8_linear_prequantized", None)) and bits in getattr(
+        native, "packed_w4a8_bits", (4,)
+    )
 
 
 @compile_op("w4a8_linear_prequantized", fake_w4a8_prequantized)
@@ -1659,6 +1667,7 @@ __all__ = [
     "int8_linear_prequantized",
     "w4a8_linear_prequantized",
     "supports_w4a8_linear_prequantized",
+    "supports_w4a8_packed_bits",
     "int8_linear_shared_input",
     "rotate_convrot",
     "prepare_convrot_hadamard",

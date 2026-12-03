@@ -351,11 +351,15 @@ at::Tensor forward_cute_prepared_impl(
   const int B = checked_int(q.size(0), "batch");
   const int T = checked_int(q.size(1), "tokens");
   const int H = checked_int(q.size(2), "heads");
-  const int N = (T + 63) / 64;
+  TORCH_CHECK(k.dim() == 4 && k.size(0) == B && k.size(2) == H &&
+              k.size(3) == 128 && k.size(1) >= T && v.sizes() == k.sizes(),
+              "prepared Sol K/V must match and cover the query length");
+  const int Tk = checked_int(k.size(1), "key tokens");
+  const int N = (T + 63) / 64, Nk = (Tk + 63) / 64;
   TORCH_CHECK(B > 0 && T > 0 && H > 0 && q.size(3) == 128 && std::isfinite(scale),
               "prepared Sol requires nonempty D128 and finite scale");
   for (const auto& tensor : {q, k, v}) {
-    TORCH_CHECK(tensor.device() == q.device() && tensor.sizes() == q.sizes() &&
+    TORCH_CHECK(tensor.device() == q.device() &&
                     tensor.scalar_type() == at::kChar && tensor.stride(3) == 1,
                 "prepared INT8 Q/K/V contract mismatch");
   }
@@ -366,9 +370,9 @@ at::Tensor forward_cute_prepared_impl(
                 "prepared Sol ", label, " contract mismatch");
   };
   check(q_scale, at::kFloat, {B, H, T}, "Q scale");
-  check(k_scale, at::kFloat, {B, H, T}, "K scale");
+  check(k_scale, at::kFloat, {B, H, Tk}, "K scale");
   check(v_scale, at::kFloat, {B, H, 128}, "V scale");
-  check(routes, at::kByte, {B, H, N, N}, "routes");
+  check(routes, at::kByte, {B, H, N, Nk}, "routes");
   check(tail_state, at::kFloat, {B, H, N, 130}, "tail state");
   int budget = 0;
   if constexpr (TokenAugmented) {
@@ -379,7 +383,7 @@ at::Tensor forward_cute_prepared_impl(
     check(extra_indices, at::kInt, {B,H,(N+1)/2,budget}, "extra indices");
     check(extra_counts, at::kInt, {B,H,(N+1)/2}, "extra counts");
   }
-  if (key_bias.defined()) check(key_bias, at::kFloat, {B,T}, "log2 key bias");
+  if (key_bias.defined()) check(key_bias, at::kFloat, {B,Tk}, "log2 key bias");
   if constexpr (RowTail) check(row_state, at::kFloat, {B,H,T,144}, "selected row state");
   using PreparedPolicy = std::conditional_t<SelectedOnly,
       SolTilePolicy<128, 16, 256>, std::conditional_t<TokenAugmented,
@@ -410,7 +414,8 @@ at::Tensor forward_cute_prepared_impl(
     auto& shape = args.kernel.shape;
     shape.batch = B;
     shape.num_heads_q = shape.num_heads_kv = H;
-    shape.seq_len_qo = shape.seq_len_kv = T;
+    shape.seq_len_qo = T;
+    shape.seq_len_kv = Tk;
     shape.seq_len_kv_cache = 0;
     shape.head_size_qk = shape.head_size_vo = 128;
     auto row_stride = [&](const at::Tensor& tensor) {
@@ -434,13 +439,14 @@ at::Tensor forward_cute_prepared_impl(
     // These old-summary views are not consumed by the prepared specialization.
     mainloop.k_centroids = mainloop.k_base = k.data_ptr<int8_t>();
     mainloop.v_means = reinterpret_cast<StorageV*>(kernel_v.data_ptr());
-    mainloop.tokens = T;
+    mainloop.tokens = Tk;
     mainloop.heads = H;
-    mainloop.blocks = N;
+    mainloop.blocks = Nk;
     mainloop.k_stride_batch = k.stride(0);
     mainloop.k_stride_head = k.stride(2);
     mainloop.prepared = {routes.data_ptr<uint8_t>(), q_scale.data_ptr<float>(),
         k_scale.data_ptr<float>(), v_scale.data_ptr<float>(), tail_state.data_ptr<float>()};
+    mainloop.prepared.query_tokens = T;
     mainloop.prepared.key_bias = key_bias.defined() ? key_bias.data_ptr<float>() : nullptr;
     if constexpr (SelectedOnly) mainloop.prepared.selected_state = selected_state.data_ptr<float>();
     if constexpr (RowTail) mainloop.prepared.row_state = row_state.data_ptr<float>();
