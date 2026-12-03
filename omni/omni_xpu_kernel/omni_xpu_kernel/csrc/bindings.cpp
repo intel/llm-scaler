@@ -986,10 +986,6 @@ PYBIND11_MODULE(_C, m) {
         py::arg("scale"), py::arg("z"), py::arg("norm_weight"),
         py::arg("eps"), py::arg("snapshots") = py::none());
 #if defined(OMNI_XPU_ARCH_BMG)
-    py::class_<omni_xpu::kitchen::PreparedW4A4>(kitchen, "PreparedW4A4")
-        .def("try_project", &omni_xpu::kitchen::PreparedW4A4::try_project,
-             py::arg("qweight"), py::arg("wscales"), py::arg("bias") = py::none());
-    kitchen.def("try_prepare_convrot_w4a4", &omni_xpu::kitchen::try_prepare_w4a4, py::arg("rotated"));
     kitchen.def("try_convrot_w4a4_dpas", &omni_xpu::kitchen::try_convrot_w4a4_dpas,
         py::arg("rotated"), py::arg("qweight"), py::arg("wscales"), py::arg("bias") = py::none(),
         "Try packed B70 S4 x S4 projection after ConvRot; return None for unsupported inputs.");

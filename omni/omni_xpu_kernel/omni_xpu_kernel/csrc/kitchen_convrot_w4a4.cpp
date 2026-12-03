@@ -241,8 +241,8 @@ bool supports_weight(const at::Tensor& w, const at::Tensor& ws, const std::optio
 }
 
 template <class T>
-PreparedW4A4 pack_input(c10::xpu::XPUStream stream, const at::Tensor& x) {
-    auto& queue = stream.queue();
+at::Tensor project(sycl::queue& queue, const at::Tensor& x, const at::Tensor& w,
+                   const at::Tensor& ws, const std::optional<at::Tensor>& bias) {
     const int rows = x.size(0), depth = x.size(1);
     auto packed = at::empty({rows, depth / 2}, x.options().dtype(at::kByte));
     auto scales = at::empty({rows}, x.options().dtype(at::kFloat));
@@ -256,42 +256,14 @@ PreparedW4A4 pack_input(c10::xpu::XPUStream stream, const at::Tensor& x) {
         pack_rows_cached<T, 8192>(queue, input, bytes, scale, rows);
     else
         pack_rows(queue, input, bytes, scale, rows, depth);
-    return {packed, scales, x.scalar_type(), stream.id()};
-}
-
-template <class T>
-at::Tensor project_input(sycl::queue& queue, const PreparedW4A4& a, const at::Tensor& w,
-                         const at::Tensor& ws, const std::optional<at::Tensor>& bias) {
-    auto out = at::empty({a.packed.size(0), w.size(0)}, a.packed.options().dtype(a.dtype));
-    project_k128_panels(queue, static_cast<const uint32_t*>(a.packed.const_data_ptr()),
-            static_cast<const uint32_t*>(w.const_data_ptr()), a.scales.const_data_ptr<float>(),
-            ws.const_data_ptr<float>(), bias ? static_cast<const T*>(bias->const_data_ptr()) : nullptr,
-            static_cast<T*>(out.data_ptr()), a.packed.size(0), w.size(0), a.packed.size(1) * 2);
+    auto out = at::empty({rows, w.size(0)}, x.options());
+    project_k128_panels(queue, static_cast<const uint32_t*>(packed.const_data_ptr()),
+            static_cast<const uint32_t*>(w.const_data_ptr()), scale, ws.const_data_ptr<float>(),
+            bias ? static_cast<const T*>(bias->const_data_ptr()) : nullptr,
+            static_cast<T*>(out.data_ptr()), rows, w.size(0), depth);
     return out;
 }
 } // namespace
-
-std::optional<PreparedW4A4> try_prepare_w4a4(const at::Tensor& x) {
-    if (!supports_input(x))
-        return std::nullopt;
-    auto stream = c10::xpu::getCurrentXPUStream(x.get_device());
-    auto& queue = stream.queue();
-    if (device::get_device_id(queue) != device::kArcProB70)
-        return std::nullopt;
-    return x.scalar_type() == at::kHalf ? pack_input<sycl::half>(stream, x) : pack_input<BFloat16>(stream, x);
-}
-
-std::optional<at::Tensor> PreparedW4A4::try_project(const at::Tensor& w, const at::Tensor& ws,
-                                                    const std::optional<at::Tensor>& bias) const {
-    if (!supports_weight(w, ws, bias, packed.device(), dtype, packed.size(1)))
-        return std::nullopt;
-    auto stream = c10::xpu::getCurrentXPUStream(packed.get_device());
-    if (stream.id() != stream_id)
-        return std::nullopt;
-    auto& queue = stream.queue();
-    return dtype == at::kHalf ? project_input<sycl::half>(queue, *this, w, ws, bias)
-                              : project_input<BFloat16>(queue, *this, w, ws, bias);
-}
 
 std::optional<at::Tensor> try_convrot_w4a4_dpas(const at::Tensor& x, const at::Tensor& w,
                                                 const at::Tensor& ws, const std::optional<at::Tensor>& bias) {
@@ -302,8 +274,8 @@ std::optional<at::Tensor> try_convrot_w4a4_dpas(const at::Tensor& x, const at::T
     if (device::get_device_id(queue) != device::kArcProB70)
         return std::nullopt;
     if (x.scalar_type() == at::kHalf)
-        return project_input<sycl::half>(queue, pack_input<sycl::half>(stream, x), w, ws, bias);
-    return project_input<BFloat16>(queue, pack_input<BFloat16>(stream, x), w, ws, bias);
+        return project<sycl::half>(queue, x, w, ws, bias);
+    return project<BFloat16>(queue, x, w, ws, bias);
 }
 } // namespace omni_xpu::kitchen
 #endif
