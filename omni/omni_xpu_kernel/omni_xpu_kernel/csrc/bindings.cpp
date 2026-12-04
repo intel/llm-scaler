@@ -18,6 +18,7 @@
 #include "kernel_tuning_overrides.h"
 #include "utils.h"
 #include "kitchen_decode.h"
+#include "kitchen_convrot_w4a4.h"
 
 namespace omni_xpu {
 namespace kitchen {
@@ -985,6 +986,11 @@ PYBIND11_MODULE(_C, m) {
         py::arg("scale"), py::arg("z"), py::arg("norm_weight"),
         py::arg("eps"), py::arg("snapshots") = py::none());
 #if defined(OMNI_XPU_ARCH_BMG)
+    kitchen.def("supports_convrot_w4a4_dpas", &omni_xpu::kitchen::supports_convrot_w4a4_dpas,
+        py::arg("device"), "Whether the selected device can run the BMG signed INT4 projection.");
+    kitchen.def("try_convrot_w4a4_dpas", &omni_xpu::kitchen::try_convrot_w4a4_dpas,
+        py::arg("rotated"), py::arg("qweight"), py::arg("wscales"), py::arg("bias") = py::none(),
+        "Try packed BMG S4 x S4 projection after ConvRot; return None for unsupported inputs.");
     kitchen.def("na3d_windowed", &omni_xpu::kitchen::na3d_windowed,
                 "B70 BF16 neighborhood attention with per-axis windows and causality",
                 py::arg("q"), py::arg("k"), py::arg("v"), py::arg("kernel_size"),

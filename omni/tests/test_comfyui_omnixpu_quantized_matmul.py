@@ -73,6 +73,25 @@ def test_w4_bridge_requires_packed_companion_and_selected_backend(device, backen
     assert 'asym_w4a8_int8' in upstream
 
 
+@pytest.mark.parametrize('available,backend,enabled', [
+    (True, 'xpu', True), (False, 'xpu', False), (True, 'eager', False), (True, None, False),
+])
+def test_cr_w4a4_requires_dpas_and_selected_xpu(available, backend, enabled):
+    original = {'convrot_w4a4'}
+    target = torch.device('xpu:2')
+
+    def select(name):
+        if name == 'convrot_w4a4_linear' and backend is None:
+            raise RuntimeError('missing implementation')
+        return backend if name == 'convrot_w4a4_linear' else 'eager'
+
+    registry = SimpleNamespace(is_available=lambda name: True, get_capable_backend=select)
+    bridged = adapter._wrap(lambda device=None: original, lambda: target, registry, RuntimeError,
+                            cr_w4a4_available=lambda device: available and device == target)
+    assert ('convrot_w4a4' not in bridged()) == enabled
+    assert bridged('xpu:0') == bridged('cpu') == original
+
+
 @pytest.fixture(scope='module')
 def comfy_ops():
     pytest.importorskip('comfy')
@@ -108,6 +127,73 @@ def comfy_bridge(monkeypatch, comfy_ops):
     assert 'int8_tensorwise' not in ops.get_disabled_quant_formats(torch.device('xpu'))
     assert ops.get_disabled_quant_formats(torch.device('cpu')) == original(torch.device('cpu'))
     return ops
+
+
+@pytest.mark.parametrize('full_precision', [False, True])
+def test_actual_cr_w4a4_checkpoint_precision(comfy_bridge, monkeypatch, full_precision):
+    from comfy_kitchen.backends import xpu
+    device = torch.device('xpu')
+    if not xpu.supports_convrot_w4a4_dpas(device):
+        pytest.skip('requires ConvRot W4A4 DPAS on the selected XPU')
+    from comfy_kitchen.backends.xpu import convrot_w4a4 as cr
+    disabled = comfy_bridge.get_disabled_quant_formats(device)
+    assert 'convrot_w4a4' not in disabled
+    factory = comfy_bridge.mixed_precision_ops({}, torch.bfloat16, disabled=disabled)
+    layer = factory.Linear(256, 48, bias=False, device=device)
+    config = {'format': 'convrot_w4a4', 'full_precision_matrix_mult': full_precision}
+    layer.load_state_dict({
+        'weight': torch.randint(-128, 128, (48, 128), dtype=torch.int8, device=device),
+        'weight_scale': torch.rand(48, device=device),
+        'comfy_quant': torch.tensor(list(json.dumps(config).encode()), dtype=torch.uint8),
+    })
+    assert layer._full_precision_mm is full_precision
+    native = cr._CONVROT_W4A4_DPAS
+    calls = []
+    def observed(*args):
+        out = native(*args)
+        assert out is not None
+        calls.append(1)
+        return out
+    monkeypatch.setattr(cr, '_CONVROT_W4A4_DPAS', observed)
+    with torch.no_grad():
+        layer(torch.randn(5, 256, dtype=torch.bfloat16, device=device))
+    assert len(calls) == (0 if full_precision else 1)
+
+
+@torch.inference_mode()
+def test_cr_w4a4_projections_observe_input_mutation(comfy_bridge, monkeypatch):
+    from comfy_kitchen.backends import xpu
+    from comfy_kitchen.backends.xpu import convrot_w4a4 as cr
+
+    device = torch.device('xpu')
+    if not xpu.supports_convrot_w4a4_dpas(device):
+        pytest.skip('requires ConvRot W4A4 DPAS on the selected XPU')
+    factory = comfy_bridge.mixed_precision_ops(
+        {}, torch.bfloat16, disabled=comfy_bridge.get_disabled_quant_formats(device))
+    layers = torch.nn.ModuleList()
+    for n, group in [(32, 256), (48, 64), (16, 256)]:
+        layer = factory.Linear(256, n, bias=False, device=device)
+        config = {'format': 'convrot_w4a4', 'convrot_groupsize': group}
+        layer.load_state_dict({
+            'weight': torch.randint(-128, 128, (n, 128), dtype=torch.int8, device=device),
+            'weight_scale': torch.ones(n, device=device),
+            'comfy_quant': torch.tensor(list(json.dumps(config).encode()), dtype=torch.uint8),
+        })
+        layers.append(layer)
+
+    def zero_input(_layer, args):
+        args[0].view(-1).zero_()
+
+    layers[1].register_forward_pre_hook(zero_input)
+    x = torch.randn(2, 7, 256, dtype=torch.bfloat16, device=device)
+    actual_input = x.clone()
+    actual = [layer(actual_input) for layer in layers]
+    monkeypatch.setattr(cr, '_CONVROT_W4A4_DPAS', None)
+    expected = [layer(x) for layer in layers]
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    assert actual[0].count_nonzero() > 0
+    assert all(y.count_nonzero() == 0 for y in actual[1:])
 
 
 def loaded_linear(ops, *, convrot, full_precision, width=256, output=96, group=256,
