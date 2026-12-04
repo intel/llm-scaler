@@ -39,6 +39,7 @@ companion supports signed INT4 DPAS on the selected device. The BMG companion
 supports the Battlemage G21 and G31 architectures. As on CUDA, eligible
 layers use the activation precision specified by the checkpoint. Explicit
 full-precision matrix multiplication requests still apply.
+Other quantized formats retain ComfyUI's own eligibility decisions.
 
 ## Install
 
