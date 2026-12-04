@@ -171,3 +171,40 @@ Switch a job only if steps 0, 1 and 3 pass and either step 2 or step 4 passes fo
 - The reviews' written list of resume triggers was not in my inputs.
 
 To check the first two first-hand, allow huggingface.co and unsloth.ai in the session's network settings.
+## Addendum: vLLM support re-checked at source (2026-12-04, 15:55 UTC)
+
+Checked directly: vLLM tags and `main` registry, the Qwen4Exp model code on `main`, PR refs, Docker Hub,
+vllm-xpu-kernels tags and PyPI, and the pages of PRs #71659 and #71866 (the first page was partly
+truncated, so its review details are from a summary and marked).
+
+- **Stock vLLM still cannot load `Qwen/Qwen4-35B-A3B`.** The registry on `main`, v0.35.0rc1 and v0.34.0
+  lists only `Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration` and `Qwen4ExpMTP`. The checkpoint's
+  class `Qwen4MoeForConditionalGeneration` is added by PR #71659 "[Model] Add Qwen4 MoE" (opened Dec 3,
+  open; two approvals reported [summary]; CI still running). It adds the class, native chat rendering,
+  `qwen4` reasoning and tool parsers, and an NVFP4 KV cache for the sparse-attention layers. Its tuning is
+  for NVIDIA and AMD only; no release target is shown.
+- **Intel XPU still refuses the architecture.** `vllm/models/qwen4_exp/__init__.py` on `main` raises
+  `NotImplementedError("Qwen4Exp currently supports CUDA and ROCm only")` when the platform is XPU.
+- **The Intel port is PR #71866 "[Qwen4][XPU] Enable Qwen4 MoE"**, opened Dec 4 by an author who signs
+  commits with an intel.com address, stacked on #71659. Open, no reviews, labelled needs-rebase (no merge
+  ref exists). Body: "an XPU implementation adapted from the NVIDIA backend, reusing existing XPU kernels".
+  Validated on 4 × Arc Pro B70 with tensor-parallel 4 and MTP 3, BF16 and FP8 checkpoints, a GSM8K run and
+  five multimodal smoke tests. No speeds given. No INT4, GPTQ, AutoRound or MXFP4 test, no single-card
+  result, and no mention of integrated GPUs or Lunar Lake.
+- **Images.** `vllm/vllm-openai:qwen4` exists (x86_64 and arm64, CUDA 13.2, pushed Dec 4 02:03 UTC). The
+  XPU image has nightlies only and no Qwen 4 tag.
+- **Kernels.** Tags v0.1.17 and v0.1.18 exist; PyPI is still 0.1.16.4.
+
+**Correction to section 1 and section 6 (DGX Spark).** The advice to try Qwen 4 on a Spark with the
+`qwen4` image needs a caveat. In the #71659 thread a user reports that image failing on DGX Spark
+(issue #71760): the NVFP4 sparse-attention KV path rejects the Spark's GPU generation, and the PR author
+says that integration is planned but not in the image. The same user reports `--kv-cache-dtype fp8`
+works on the Spark, and a community workaround exists (eugr/spark-vllm-docker #475). So on a Spark: use
+the FP8 KV cache flag or that community build, and expect rough edges this week.
+
+**What this means for the console.** Unchanged, and now with a clearer path to watch. Qwen 4 on vLLM-XPU
+needs, in order: #71659 merged; #71866 rebased, reviewed and merged; a tagged release containing both; a
+kernels release on PyPI that matches; a 4-bit expert checkpoint format the XPU path accepts; and evidence
+on a single card. Only the first is close. An Intel engineer porting on release day is a good sign for
+Intel's commitment to this model family on Arc, but the target is four 32 GB discrete cards, which is
+roughly four times your memory.
