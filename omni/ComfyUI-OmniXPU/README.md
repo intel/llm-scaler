@@ -36,10 +36,9 @@ It also recognizes `asym_w4a8_int8` when Kitchen selects its XPU W4A8 backend
 and the companion exports packed W4A8 decode. It enables
 `convrot_w4a4` when Kitchen selects its XPU operator and the installed
 companion supports signed INT4 DPAS on the selected device. The BMG companion
-supports the Battlemage G21 and G31 architectures. Eligible layers use ComfyUI's ordinary
-linear forward path. Model requests for full-precision
-matrix multiplication still apply. Other
-quantized formats retain ComfyUI's own eligibility decisions.
+supports the Battlemage G21 and G31 architectures. As on CUDA, eligible
+layers use the activation precision specified by the checkpoint. Explicit
+full-precision matrix multiplication requests still apply.
 
 ## Install
 
