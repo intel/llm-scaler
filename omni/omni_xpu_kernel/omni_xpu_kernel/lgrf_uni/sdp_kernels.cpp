@@ -12,6 +12,10 @@
 #include "esimd_kernel_api.h"
 #include "sdp_config.h"
 
+// Rows actually present in the K/V buffers. csrc/sdp.cpp pads K/V with zero rows to a multiple of 16
+// and passes the real length as kv_len, so the kernels mask the padded rows out of the softmax.
+static inline uint32_t kvRowsPadded16(uint32_t kvSeqLen) { return (kvSeqLen + 15) / 16 * 16; }
+
 using fp16 = sycl::half;
 using bf16 = sycl::ext::oneapi::bfloat16;
 

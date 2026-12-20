@@ -52,8 +52,8 @@ ESIMD_INLINE void flashAttnBMha128Bf16IoPrecomputed(
 
   // Offset pointers for batch
   qState  += batchIdx * activationLength * headQ * HD * sizeof(fp16);
-  kState  += batchIdx * kvSeqLen * headKv * HD * sizeof(fp16);
-  vState  += batchIdx * kvSeqLen * headKv * HD * sizeof(fp16);
+  kState  += batchIdx * kvRowsPadded16(kvSeqLen) * headKv * HD * sizeof(fp16);
+  vState  += batchIdx * kvRowsPadded16(kvSeqLen) * headKv * HD * sizeof(fp16);
   out     += batchIdx * activationLength * headQ * HD * sizeof(fp16);
 
   // Q stored as bf16 (no conversion needed — used directly in bf16 QK DPAS)
@@ -74,7 +74,9 @@ ESIMD_INLINE void flashAttnBMha128Bf16IoPrecomputed(
   uint32_t widthInByteQ = headQ * HD * sizeof(fp16) - 1;
   uint32_t widthInByteKV = headKv * HD * sizeof(fp16) - 1;
   uint32_t heightQ = activationLength - 1;
-  uint32_t heightKv = kvSeqLen - 1;
+  // kvSeqLen is the real K/V length (used for the softmax mask below). The host pads the K/V buffers
+  // with zero rows up to a multiple of 16, so the 2D block loads use the padded row count.
+  uint32_t heightKv = kvRowsPadded16(kvSeqLen) - 1;
 
   uint32_t qCoordX = headIdx * HD >> 1;
   uint32_t qCoordY = h * Q_GRP + hhq * 16;
@@ -426,7 +428,11 @@ ESIMD_INLINE void flashAttnBMha128Bf16IoPrecomputed(
       for (int k = 0; k < 4; k++) {
         #pragma unroll
         for (int kk = 0; kk < 16; kk++) {
-          tempOutput.select<16, 1>(256 * k + 16 * kk).merge(FP32_MIN, softmaxPositions.select<16, 0>(kk) >= kvSeqLen);
+          // One row = one key (16 lanes = 16 queries): mask the whole row when that key is past the real
+          // length, so the zero-padded rows do not take part in the softmax.
+          if (loopIdx * 64 + 16 * k + kk >= kvSeqLen) {
+            tempOutput.select<16, 1>(256 * k + 16 * kk) = FP32_MIN;
+          }
         }
         softmaxPositions.select<16, 1>(0) = softmaxPositions.select<16, 1>(0) + 16;
       }

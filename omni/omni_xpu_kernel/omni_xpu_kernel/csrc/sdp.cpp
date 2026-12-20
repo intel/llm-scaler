@@ -369,7 +369,9 @@ torch::Tensor sdp(torch::Tensor q, torch::Tensor k, torch::Tensor v) {
             const_cast<void*>(alpha_ptr),
             out.data_ptr(),
             static_cast<int>(q.size(1)),
-            static_cast<int>(kv_len + kv_pad),
+            // Pass the real length: the kernels mask positions >= kv_len out of the softmax and round it
+            // up to a multiple of 16 for the 2D block loads (the buffers were padded above).
+            static_cast<int>(kv_len),
             static_cast<int>(q.size(2)),
             static_cast<int>(k.size(2)),
             &queue);

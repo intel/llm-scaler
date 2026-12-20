@@ -284,22 +284,14 @@ class TestStandaloneSDPKernel:
     @pytest.mark.parametrize("dim", [64, 128])
     @pytest.mark.parametrize("kv_len", [1, 5, 15, 17, 65, 100])
     def test_sdp_non_aligned_kv_len(self, xpu_device, dtype, dim, kv_len):
-        """kv_len not multiple of 16: sdp.cpp pads K/V to multiple of 16 with zeros.
-        Compare against SDPA with the same padded input (both see identical data)."""
+        """kv_len not multiple of 16: sdp.cpp pads K/V to multiple of 16 with zeros internally.
+        The padded rows must not take part in the softmax, so compare against SDPA on the unpadded input."""
         from omni_xpu_kernel import sdp
 
         q, k, v = make_qkv(xpu_device, q_len=64, kv_len=kv_len, heads=8, dim=dim, dtype=dtype)
 
         out_kernel = sdp.sdp(q, k, v)
-
-        # Build padded reference: pad K/V identically to what sdp.cpp does
-        kv_pad = (16 - kv_len % 16) % 16
-        if kv_pad > 0:
-            k_ref = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, kv_pad))
-            v_ref = torch.nn.functional.pad(v, (0, 0, 0, 0, 0, kv_pad))
-        else:
-            k_ref, v_ref = k, v
-        out_ref = torch_sdpa_reference(q, k_ref, v_ref)
+        out_ref = torch_sdpa_reference(q, k, v)
 
         # No NaN allowed
         assert not (out_kernel != out_kernel).any().item(), \
