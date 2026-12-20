@@ -300,6 +300,32 @@ class TestStandaloneSDPKernel:
         rtol, atol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
         torch.testing.assert_close(out_kernel, out_ref, rtol=rtol, atol=atol)
 
+    @pytest.mark.skipif(not has_xpu(), reason="XPU not available")
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("dim", [64, 128])
+    # 77: CLIP text length (SDXL cross-attention). 4429: SD3.5 Medium joint attention at 1024x1024
+    # (4096 image + 333 text tokens), where this was found.
+    @pytest.mark.parametrize("kv_len", [77, 4429])
+    def test_sdp_non_aligned_kv_len_negative_scores(self, xpu_device, dtype, dim, kv_len):
+        """kv_len not multiple of 16, with every real score negative.
+
+        A zero-padded row has score 0, so if it took part in the softmax it would get most of the
+        weight here. With random q/k (test_sdp_non_aligned_kv_len) the scores are around 0 and the
+        error is much smaller, so that test alone can miss it."""
+        from omni_xpu_kernel import sdp
+
+        q, k, v = make_qkv(xpu_device, q_len=64, kv_len=kv_len, heads=8, dim=dim, dtype=dtype)
+        # Make every score q.k negative: q elements positive, k elements negative.
+        q, k = q.abs(), -k.abs()
+        scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float())
+        assert (scores < 0).all(), "test setup: all real scores must be negative"
+
+        out_kernel = sdp.sdp(q, k, v)
+        out_ref = torch_sdpa_reference(q, k, v)
+
+        rtol, atol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+        torch.testing.assert_close(out_kernel, out_ref, rtol=rtol, atol=atol)
+
     # ── GQA (grouped query attention: headQ != headKv) ───────────────────
 
     @pytest.mark.skipif(not has_xpu(), reason="XPU not available")
