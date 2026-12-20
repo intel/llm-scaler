@@ -1,6 +1,10 @@
 #pragma once
 
 // DLL import declarations for ESIMD SDP kernels (built with doubleGRF)
+//
+// kv_len is the real K/V length; keys at positions >= kv_len are masked out of the softmax.
+// K and V must hold kv_len rounded up to a multiple of 16 rows, zero-padded (the 2D block loads
+// read 16 rows at a time). csrc/sdp.cpp does this padding before calling these.
 
 #ifdef _WIN32
   #define ESIMD_KERNEL_API __declspec(dllimport)

@@ -67,7 +67,6 @@ ESIMD_INLINE void flashAttnBMhaBf16IoFp32AccumPrecomputed(
   simd<float, 16 * 64> tempOutput;
   auto tempBufferAsFp16 = tempBuffer.template bit_cast_view<fp16>();
   auto tempBufferAsBf16 = tempBuffer.template bit_cast_view<bf16>();
-  auto ui32Temp = tempBuffer.template bit_cast_view<uint32_t>();
   // S*V accumulator is fp32 (no clamp needed)
   simd<float, 16 * HD> finalOutput = 0;
   simd<float, 16> fp32SoftMaxTemp = 0;
@@ -492,10 +491,8 @@ ESIMD_INLINE void flashAttnBMhaBf16IoFp32AccumPrecomputed(
       auto fp32CurrentMaxTemp = tempBuffer.select<16, 1>(0);
       auto fp32SoftMaxCompensation = tempBuffer.select<16, 1>(16);
       auto fp32Exp2Temp = tempBuffer.select<16, 1>(32);
-      auto softmaxPositions = ui32Temp.select<16, 1>(48);
       simd<float, 8 * 16> ttemp;
 
-      softmaxPositions.select<16, 1>(0) = baseOffsetInc16AsVector + loopIdx * 64;
       #pragma unroll
       for (int k = 0; k < 4; k++) {
         #pragma unroll
@@ -506,7 +503,6 @@ ESIMD_INLINE void flashAttnBMhaBf16IoFp32AccumPrecomputed(
             tempOutput.select<16, 1>(256 * k + 16 * kk) = FP32_MIN;
           }
         }
-        softmaxPositions.select<16, 1>(0) = softmaxPositions.select<16, 1>(0) + 16;
       }
 
       fp32CurrentMaxTemp = fp32HistoricMaxTemp;
