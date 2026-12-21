@@ -326,6 +326,30 @@ class TestStandaloneSDPKernel:
         rtol, atol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
         torch.testing.assert_close(out_kernel, out_ref, rtol=rtol, atol=atol)
 
+    @pytest.mark.skipif(not has_xpu(), reason="XPU not available")
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("dim", [64, 128])
+    @pytest.mark.parametrize("kv_len", [77, 4429])
+    def test_sdp_non_aligned_kv_len_exact_output(self, xpu_device, dtype, dim, kv_len):
+        """Deterministic input with a known answer, so bf16 also catches padded rows at large kv_len.
+
+        All real scores are equal (and negative), so the softmax is uniform over the kv_len real keys:
+        every output element is (64 rows * 64.0) / kv_len. A padded row with score 0 would take most of
+        the weight and pull the output toward 0."""
+        from omni_xpu_kernel import sdp
+
+        q, k, v = make_qkv(xpu_device, q_len=64, kv_len=kv_len, heads=8, dim=dim, dtype=dtype)
+        q.fill_(1.0)
+        k.fill_(-1.0)
+        v.zero_()
+        v[:, :64].fill_(64.0)
+
+        out_kernel = sdp.sdp(q, k, v)
+        expected = torch.full_like(out_kernel, 64 * 64.0 / kv_len)
+
+        rtol, atol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+        torch.testing.assert_close(out_kernel, expected, rtol=rtol, atol=atol)
+
     # ── GQA (grouped query attention: headQ != headKv) ───────────────────
 
     @pytest.mark.skipif(not has_xpu(), reason="XPU not available")

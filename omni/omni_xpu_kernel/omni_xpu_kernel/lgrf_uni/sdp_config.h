@@ -62,3 +62,7 @@ using ActiveConfigHD64 = ConfigPTLH_HD64;
 #endif
 
 }  // namespace sdp_config
+
+// Rows actually present in the K/V buffers. csrc/sdp.cpp pads K/V with zero rows to a multiple of 16
+// and passes the real length as kv_len, so the kernels mask the padded rows out of the softmax.
+inline constexpr uint32_t kvRowsPadded16(uint32_t kvSeqLen) { return (kvSeqLen + 15) / 16 * 16; }
