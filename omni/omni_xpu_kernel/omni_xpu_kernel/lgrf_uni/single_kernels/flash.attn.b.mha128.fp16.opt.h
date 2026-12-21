@@ -466,14 +466,16 @@ ESIMD_INLINE void flashAttnBMha128Fp16OptPrecomputed(
       auto fp32Exp2Temp = tempBuffer.select<16, 1>(32);
       simd<float, 8 * 16> ttemp;
 
-      #pragma unroll
-      for (int k = 0; k < 4; k++) {
+      // One row = one key (16 lanes = 16 queries): mask the whole row when that key is past the real
+      // length, so the zero-padded rows do not take part in the softmax. Only the last 64-key tile can
+      // hold such rows, and only when kvSeqLen is not a multiple of 64.
+      if (loopIdx * 64 + 64 > kvSeqLen) {
         #pragma unroll
-        for (int kk = 0; kk < 16; kk++) {
-          // One row = one key (16 lanes = 16 queries): mask the whole row when that key is past the real
-          // length, so the zero-padded rows do not take part in the softmax.
-          if (loopIdx * 64 + 16 * k + kk >= kvSeqLen) {
-            tempOutput.select<16, 1>(256 * k + 16 * kk) = FP32_MIN;
+        for (int k = 0; k < 4; k++) {
+          #pragma unroll
+          for (int kk = 0; kk < 16; kk++) {
+            simd<uint32_t, 16> keyIndex = loopIdx * 64 + 16 * k + kk;  // the same key for all 16 lanes
+            tempOutput.select<16, 1>(256 * k + 16 * kk).merge(FP32_MIN, keyIndex >= kvSeqLen);
           }
         }
       }
