@@ -112,7 +112,7 @@ def run_bench(container, model:ModelSpec, batch,config:ScriptConfig):
         outstr += '--random-input-len=%d ' % config.Dataset.input_len
         outstr += '--random-output-len=%d ' % config.Dataset.output_len
     else:
-        outstr += 'dataset-path %s' % config.Dataset.path
+        outstr += '--dataset-path %s ' % config.Dataset.path
     outstr += '--ignore-eos '
     outstr += '--num-prompt %d ' % batch
     outstr += '--trust_remote_code '
