@@ -284,22 +284,14 @@ class TestStandaloneSDPKernel:
     @pytest.mark.parametrize("dim", [64, 128])
     @pytest.mark.parametrize("kv_len", [1, 5, 15, 17, 65, 100])
     def test_sdp_non_aligned_kv_len(self, xpu_device, dtype, dim, kv_len):
-        """kv_len not multiple of 16: sdp.cpp pads K/V to multiple of 16 with zeros.
-        Compare against SDPA with the same padded input (both see identical data)."""
+        """kv_len not multiple of 16: sdp.cpp pads K/V to multiple of 16 with zeros internally.
+        The padded rows must not take part in the softmax, so compare against SDPA on the unpadded input."""
         from omni_xpu_kernel import sdp
 
         q, k, v = make_qkv(xpu_device, q_len=64, kv_len=kv_len, heads=8, dim=dim, dtype=dtype)
 
         out_kernel = sdp.sdp(q, k, v)
-
-        # Build padded reference: pad K/V identically to what sdp.cpp does
-        kv_pad = (16 - kv_len % 16) % 16
-        if kv_pad > 0:
-            k_ref = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, kv_pad))
-            v_ref = torch.nn.functional.pad(v, (0, 0, 0, 0, 0, kv_pad))
-        else:
-            k_ref, v_ref = k, v
-        out_ref = torch_sdpa_reference(q, k_ref, v_ref)
+        out_ref = torch_sdpa_reference(q, k, v)
 
         # No NaN allowed
         assert not (out_kernel != out_kernel).any().item(), \
@@ -307,6 +299,56 @@ class TestStandaloneSDPKernel:
 
         rtol, atol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
         torch.testing.assert_close(out_kernel, out_ref, rtol=rtol, atol=atol)
+
+    @pytest.mark.skipif(not has_xpu(), reason="XPU not available")
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("dim", [64, 128])
+    # 77: CLIP text length (SDXL cross-attention). 4429: SD3.5 Medium joint attention at 1024x1024
+    # (4096 image + 333 text tokens), where this was found.
+    @pytest.mark.parametrize("kv_len", [77, 4429])
+    def test_sdp_non_aligned_kv_len_negative_scores(self, xpu_device, dtype, dim, kv_len):
+        """kv_len not multiple of 16, with every real score negative.
+
+        A zero-padded row has score 0, so if it took part in the softmax it would get most of the
+        weight here. With random q/k (test_sdp_non_aligned_kv_len) the scores are around 0 and the
+        error is much smaller, so that test alone can miss it."""
+        from omni_xpu_kernel import sdp
+
+        q, k, v = make_qkv(xpu_device, q_len=64, kv_len=kv_len, heads=8, dim=dim, dtype=dtype)
+        # Make every score q.k negative: q elements positive, k elements negative.
+        q, k = q.abs(), -k.abs()
+        scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float())
+        assert (scores < 0).all(), "test setup: all real scores must be negative"
+
+        out_kernel = sdp.sdp(q, k, v)
+        out_ref = torch_sdpa_reference(q, k, v)
+
+        rtol, atol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+        torch.testing.assert_close(out_kernel, out_ref, rtol=rtol, atol=atol)
+
+    @pytest.mark.skipif(not has_xpu(), reason="XPU not available")
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("dim", [64, 128])
+    @pytest.mark.parametrize("kv_len", [77, 4429])
+    def test_sdp_non_aligned_kv_len_exact_output(self, xpu_device, dtype, dim, kv_len):
+        """Deterministic input with a known answer, so bf16 also catches padded rows at large kv_len.
+
+        All real scores are equal (and negative), so the softmax is uniform over the kv_len real keys:
+        every output element is (64 rows * 64.0) / kv_len. A padded row with score 0 would take most of
+        the weight and pull the output toward 0."""
+        from omni_xpu_kernel import sdp
+
+        q, k, v = make_qkv(xpu_device, q_len=64, kv_len=kv_len, heads=8, dim=dim, dtype=dtype)
+        q.fill_(1.0)
+        k.fill_(-1.0)
+        v.zero_()
+        v[:, :64].fill_(64.0)
+
+        out_kernel = sdp.sdp(q, k, v)
+        expected = torch.full_like(out_kernel, 64 * 64.0 / kv_len)
+
+        rtol, atol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+        torch.testing.assert_close(out_kernel, expected, rtol=rtol, atol=atol)
 
     # ── GQA (grouped query attention: headQ != headKv) ───────────────────
 

@@ -61,7 +61,6 @@ ESIMD_INLINE void flashAttnBMhaFp16OptPrecomputed(
   simd<float, 16 * 32> tempBuffer;
   simd<float, 16 * 64> tempOutput;
   auto tempBufferAsFp16 = tempBuffer.template bit_cast_view<fp16>();
-  auto ui32Temp = tempBuffer.template bit_cast_view<uint32_t>();
   simd<fp16, 16 * HD> finalOutput = 0;
   simd<float, 16> fp32SoftMaxTemp = 0;
   simd<float, 16> fp32HistoricMaxTemp = FP32_MIN;
@@ -72,7 +71,9 @@ ESIMD_INLINE void flashAttnBMhaFp16OptPrecomputed(
   uint32_t widthInByteQ = headQ * HD * sizeof(fp16) - 1;
   uint32_t widthInByteKV = headKv * HD * sizeof(fp16) - 1;
   uint32_t heightQ = activationLength - 1;
-  uint32_t heightKv = kvSeqLen - 1;
+  // kvSeqLen is the real K/V length (used for the softmax mask below). The host pads the K/V buffers
+  // with zero rows up to a multiple of 16, so the 2D block loads use the padded row count.
+  uint32_t heightKv = kvRowsPadded16(kvSeqLen) - 1;
 
   uint32_t qCoordX = headIdx * HD >> 1;
   uint32_t qCoordY = h * Q_GRP + hhq * 16;
@@ -478,17 +479,20 @@ ESIMD_INLINE void flashAttnBMhaFp16OptPrecomputed(
       auto fp32CurrentMaxTemp = tempBuffer.select<16, 1>(0);
       auto fp32SoftMaxCompensation = tempBuffer.select<16, 1>(16);
       auto fp32Exp2Temp = tempBuffer.select<16, 1>(32);
-      auto softmaxPositions = ui32Temp.select<16, 1>(48);
       simd<float, 8 * 16> ttemp;
 
-      softmaxPositions.select<16, 1>(0) = baseOffsetInc16AsVector + loopIdx * 64;
-      #pragma unroll
-      for (int k = 0; k < 4; k++) {
+      // One row = one key (16 lanes = 16 queries): mask the whole row when that key is past the real
+      // length, so the zero-padded rows do not take part in the softmax. Only the last 64-key tile can
+      // hold such rows, and only when kvSeqLen is not a multiple of 64.
+      if (loopIdx * 64 + 64 > kvSeqLen) {
         #pragma unroll
-        for (int kk = 0; kk < 16; kk++) {
-          tempOutput.select<16, 1>(256 * k + 16 * kk).merge(FP32_MIN, softmaxPositions.select<16, 0>(kk) >= kvSeqLen);
+        for (int k = 0; k < 4; k++) {
+          #pragma unroll
+          for (int kk = 0; kk < 16; kk++) {
+            simd<uint32_t, 16> keyIndex = loopIdx * 64 + 16 * k + kk;  // the same key for all 16 lanes
+            tempOutput.select<16, 1>(256 * k + 16 * kk).merge(FP32_MIN, keyIndex >= kvSeqLen);
+          }
         }
-        softmaxPositions.select<16, 1>(0) = softmaxPositions.select<16, 1>(0) + 16;
       }
 
       fp32CurrentMaxTemp = fp32HistoricMaxTemp;
