@@ -649,6 +649,154 @@ void launch_qwen_d128_rms_rope_indexed(
     }, q.device(), "kitchen_rms_rope_qwen_d128");
 }
 
+#if defined(OMNI_XPU_ARCH_BMG)
+// Rows handled by one subgroup of the block-IO route.
+constexpr int QWEN_BLOCK_ROWS = 4;
+
+// The block-IO route reads whole 256-byte rows, so it needs dense, 64-byte
+// aligned Q/K, groups of four heads that share one frequency row, and a dense
+// frequency table. The table and the scales are read as float4 and float2.
+// Everything else keeps the per-element route.
+bool use_qwen_d128_block_io(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& freqs,
+    const torch::Tensor& q_scale,
+    const torch::Tensor& k_scale,
+    const torch::Tensor& q_out,
+    const torch::Tensor& k_out) {
+    const auto aligned = [](const torch::Tensor& x, std::uintptr_t bytes = 64) {
+        return reinterpret_cast<std::uintptr_t>(x.data_ptr()) % bytes == 0;
+    };
+    const auto& sizes =
+        at::xpu::getDeviceProperties(q.device().index())->sub_group_sizes;
+    return q.is_contiguous() && k.is_contiguous() &&
+        aligned(q) && aligned(k) && aligned(q_out) && aligned(k_out) &&
+        aligned(freqs, 16) && aligned(q_scale, 8) && aligned(k_scale, 8) &&
+        q.size(2) % QWEN_BLOCK_ROWS == 0 &&
+        q.size(0) * q.size(1) * q.size(2) <= INT32_MAX &&
+        freqs.size(2) == 1 && freqs.size(3) >= 64 &&
+        freqs.stride(3) == 4 && freqs.stride(4) == 2 && freqs.stride(5) == 1 &&
+        std::find(sizes.begin(), sizes.end(), 16) != sizes.end();
+}
+
+// Same arithmetic as launch_qwen_d128_rms_rope_indexed<..., false>, with each
+// subgroup loading and storing four 256-byte rows as blocks. The result is
+// bit-identical because the RMS sum keeps the same reduction tree.
+void launch_qwen_d128_rms_rope_block_io(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& freqs,
+    const torch::Tensor& q_scale,
+    const torch::Tensor& k_scale,
+    torch::Tensor& q_out,
+    torch::Tensor& k_out,
+    float epsilon) {
+    namespace exp = sycl::ext::oneapi::experimental;
+    constexpr int dim = 128;
+    constexpr int pairs = dim / 2;
+    constexpr int lanes = 16;
+    constexpr int vectors = pairs / lanes;
+    constexpr int workgroup_size = 4 * lanes;
+    const uint32_t blocks = static_cast<uint32_t>(
+        q.size(0) * q.size(1) * q.size(2) / QWEN_BLOCK_ROWS);
+    const auto fm = freq_meta(freqs);
+    const RmsRowDivider<uint32_t> token_divider(
+        static_cast<uint32_t>(q.size(2) / QWEN_BLOCK_ROWS));
+    const RmsRowDivider<uint32_t> sequence_divider(
+        static_cast<uint32_t>(q.size(1)));
+    // One uint32 holds the two BF16 values that are rotated together.
+    const auto* qp = reinterpret_cast<const uint32_t*>(q.data_ptr());
+    const auto* kp = reinterpret_cast<const uint32_t*>(k.data_ptr());
+    auto* qop = reinterpret_cast<uint32_t*>(q_out.data_ptr());
+    auto* kop = reinterpret_cast<uint32_t*>(k_out.data_ptr());
+    const auto* qsp = q_scale.data_ptr<float>();
+    const auto* ksp = k_scale.data_ptr<float>();
+    const auto* fp = freqs.data_ptr<float>();
+    const size_t global_size =
+        (static_cast<size_t>(2) * blocks * lanes + workgroup_size - 1) /
+        workgroup_size * workgroup_size;
+    utils::submit_kernel([&](sycl::handler& handler) {
+        handler.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(global_size),
+                              sycl::range<1>(workgroup_size)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(lanes)]] {
+                constexpr exp::properties block_io{
+                    exp::data_placement_striped, exp::contiguous_memory,
+                    exp::full_group, exp::alignment<64>};
+                const uint32_t global_block =
+                    static_cast<uint32_t>(item.get_global_id(0) / lanes);
+                if (global_block >= 2 * blocks) return;
+                const auto sg = item.get_sub_group();
+                const int lane = sg.get_local_linear_id();
+                const bool key = global_block >= blocks;
+                const uint32_t block = key ? global_block - blocks : global_block;
+                const auto token_index = sequence_divider.divmod(
+                    token_divider.divmod(block).div);
+                const size_t offset =
+                    static_cast<size_t>(block) * QWEN_BLOCK_ROWS * pairs;
+                const auto* x = (key ? kp : qp) + offset;
+                auto* y = (key ? kop : qop) + offset;
+                const auto* scale = key ? ksp : qsp;
+                const auto* f = fp +
+                    (fm.n0 == 1 ? 0 : token_index.div) * fm.stride0 +
+                    (fm.n1 == 1 ? 0 : token_index.mod) * fm.stride1;
+
+                sycl::vec<uint32_t, vectors> packed[QWEN_BLOCK_ROWS];
+                for (int row = 0; row < QWEN_BLOCK_ROWS; ++row)
+                    exp::group_load(sg, x + row * pairs, packed[row], block_io);
+                sycl::vec<float, 4> turn[vectors];
+                sycl::vec<float, 2> gain[vectors];
+                for (int part = 0; part < vectors; ++part) {
+                    const int pair = lanes * part + lane;
+                    turn[part] = *reinterpret_cast<const sycl::vec<float, 4>*>(
+                        f + 4 * pair);
+                    gain[part] = *reinterpret_cast<const sycl::vec<float, 2>*>(
+                        scale + 2 * pair);
+                }
+
+                for (int row = 0; row < QWEN_BLOCK_ROWS; ++row) {
+                    float first[vectors], second[vectors];
+                    for (int part = 0; part < vectors; ++part) {
+                        const uint32_t bits = packed[row][part];
+                        first[part] = sycl::bit_cast<float>(bits << 16);
+                        second[part] = sycl::bit_cast<float>(bits & 0xFFFF0000u);
+                    }
+                    // The 32-lane tree adds pair p to p+32, then reduces
+                    // distances 16..1. Here p+16 is in the same lane, so the
+                    // distance-16 step is the middle addition.
+                    float even = (first[0] * first[0] + first[2] * first[2]) +
+                        (first[1] * first[1] + first[3] * first[3]);
+                    float odd = (second[0] * second[0] + second[2] * second[2]) +
+                        (second[1] * second[1] + second[3] * second[3]);
+                    for (int mask = 8; mask; mask /= 2) {
+                        even += sycl::permute_group_by_xor(sg, even, mask);
+                        odd += sycl::permute_group_by_xor(sg, odd, mask);
+                    }
+                    const float inverse_rms =
+                        sycl::rsqrt((even + odd) / dim + epsilon);
+                    for (int part = 0; part < vectors; ++part) {
+                        // The BF16 normalized intermediate is model-observable.
+                        const float v0 = static_cast<float>(static_cast<bf16>(
+                            first[part] * inverse_rms * gain[part][0]));
+                        const float v1 = static_cast<float>(static_cast<bf16>(
+                            second[part] * inverse_rms * gain[part][1]));
+                        const bf16 out0 = static_cast<bf16>(
+                            turn[part][0] * v0 + turn[part][1] * v1);
+                        const bf16 out1 = static_cast<bf16>(
+                            turn[part][2] * v0 + turn[part][3] * v1);
+                        packed[row][part] =
+                            static_cast<uint32_t>(sycl::bit_cast<uint16_t>(out0)) |
+                            static_cast<uint32_t>(sycl::bit_cast<uint16_t>(out1)) << 16;
+                    }
+                }
+                for (int row = 0; row < QWEN_BLOCK_ROWS; ++row)
+                    exp::group_store(sg, packed[row], y + row * pairs, block_io);
+            });
+    }, q.device(), "kitchen_rms_rope_qwen_d128_block_io");
+}
+#endif
+
 template <bool SplitHalf>
 void launch_qwen_d128_rms_rope(
     const torch::Tensor& q,
@@ -661,6 +809,16 @@ void launch_qwen_d128_rms_rope(
     float epsilon) {
     const int64_t rows = q.size(0) * q.size(1) * q.size(2);
     if (rows == 0) return;
+#if defined(OMNI_XPU_ARCH_BMG)
+    if constexpr (!SplitHalf) {
+        if (use_qwen_d128_block_io(
+                q, k, freqs, q_scale, k_scale, q_out, k_out)) {
+            launch_qwen_d128_rms_rope_block_io(
+                q, k, freqs, q_scale, k_scale, q_out, k_out, epsilon);
+            return;
+        }
+    }
+#endif
     // Torch's fast uint32 divider requires each dividend <= INT32_MAX.
     // Select by that arithmetic range, without restricting B, L or H.
     const int64_t heads = q.size(2);

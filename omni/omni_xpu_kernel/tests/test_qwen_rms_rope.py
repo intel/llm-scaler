@@ -235,3 +235,36 @@ def test_split_half_adversarial_bits(monkeypatch,case):
         elif case=="outliers":x.mul_(1e4);x.flatten()[::97]=-3e6
         else:x.flatten()[:3]=torch.tensor([float("inf"),-float("inf"),float("nan")],device="xpu",dtype=x.dtype)
     assert_bits(rotary.rms_kitchen_rope_split_half(*tensors),generic(monkeypatch,tensors,split_half=True))
+
+
+@pytest.mark.parametrize("batch,sequence,heads,freq_layout", [
+    (1, 4096, 32, "normal"),
+    (1, 17, 4, "normal"),
+    (1, 333, 40, "normal"),
+    (2, 65, 12, "normal"),
+    (3, 17, 32, "per_batch"),
+    (2, 17, 32, "time_broadcast"),
+])
+@torch.inference_mode()
+def test_qwen_block_io_bits_match_generic(monkeypatch, batch, sequence, heads, freq_layout):
+    for scale in (1e-3, 1.0, 1e3):
+        q, k, f, qs, ks = inputs(sequence, freq_layout, heads=heads, batch=batch)
+        q, k = q * scale, k * scale
+        q[..., 7] *= 50  # one dominant column makes the sum order visible
+        tensors = (q, k, f, qs, ks)
+        assert_bits(rotary.rms_kitchen_rope(*tensors), generic(monkeypatch, tensors))
+
+
+@pytest.mark.parametrize("shifted_input", range(5), ids=["q", "k", "freqs", "q_scale", "k_scale"])
+@torch.inference_mode()
+def test_qwen_unaligned_input_keeps_bits(monkeypatch, shifted_input):
+    q, k, f, qs, ks = inputs()
+    # Float scales are used in place; other dtypes are converted to a new tensor.
+    tensors = [q, k, f, qs.float(), ks.float()]
+    source = tensors[shifted_input]
+    # One element past an allocation start: contiguous, but not aligned.
+    shifted = torch.empty(source.numel() + 1, device="xpu", dtype=source.dtype)[1:].view(source.shape)
+    shifted.copy_(source)
+    assert shifted.is_contiguous() and shifted.data_ptr() % 8 != 0
+    tensors[shifted_input] = shifted
+    assert_bits(rotary.rms_kitchen_rope(*tensors), generic(monkeypatch, tensors))
