@@ -135,6 +135,21 @@ After an official package upgrade, an incompatible provider is skipped in
 `auto` mode instead of being forced into a new API contract. Upgrade the
 corresponding provider wheel to restore XPU routing.
 
+INT8 models still run without the Kitchen XPU backend, only much slower. If
+sampling is slower than expected, look for this line in the startup log:
+
+```text
+[OmniXPU] quantized_matmul_adapter: skipped (Kitchen XPU backend is unavailable or disabled)
+```
+
+On an Arc Pro B60, Qwen Image 2.1 INT8 ConvRot (1024x1024, CFG 3) took 4.13 s
+per step without the backend and 1.53 s with it.
+
+The official `comfy-kitchen` package does not include this backend. Its source is
+[`comfy-kitchen-xpu`](https://github.com/xiangyuT/comfy-kitchen-xpu). The revision
+used here is pinned in [`build.sh`](../build.sh), and the wheel build steps are in
+the [`Dockerfile`](../docker/Dockerfile).
+
 The image's Linux provider defaults to `native_hook`, keeping Torch's native
 XPU allocator while AIMDO manages DynamicVRAM weights. The standard
 `start_comfyui.sh` entrypoint validates the provider, resolves its default and
@@ -257,6 +272,24 @@ OMNIXPU_MEDIAN_STRICT_INDICES=1
 `OMNIXPU_MEDIAN_STRICT_INDICES=1` reproduces the exact tie-break indices. The
 median workaround was only verified on BMG with Torch 2.10 and remains
 disabled by default on other configurations.
+
+## Same seed, different image?
+
+If the same prompt, seed and settings give a slightly different image each time,
+nothing is broken. This is easy to miss, because each image looks fine on its own.
+
+To get the same image every time, start ComfyUI with its own option:
+
+```bash
+python main.py --deterministic
+```
+
+Why it happens: for some matrix sizes, oneDNN adds numbers in the order in which
+the GPU cores finish. A different order rounds slightly differently, and these
+tiny differences grow over the sampling steps.
+
+The option is off by default and can be slightly slower. Images can still change
+after an update of the driver, PyTorch, oneDNN or this node.
 
 ## Model Sparse Attention
 
