@@ -145,6 +145,11 @@ sampling is slower than expected, look for this line in the startup log:
 On an Arc Pro B60, Qwen Image 2.1 INT8 ConvRot (1024x1024, CFG 3) took 4.13 s
 per step without the backend and 1.53 s with it.
 
+The official `comfy-kitchen` package does not include this backend. Its source is
+[`comfy-kitchen-xpu`](https://github.com/xiangyuT/comfy-kitchen-xpu). The revision
+used here is pinned in [`build.sh`](../build.sh), and the wheel build steps are in
+the [`Dockerfile`](../docker/Dockerfile).
+
 The image's Linux provider defaults to `native_hook`, keeping Torch's native
 XPU allocator while AIMDO manages DynamicVRAM weights. The standard
 `start_comfyui.sh` entrypoint validates the provider, resolves its default and
