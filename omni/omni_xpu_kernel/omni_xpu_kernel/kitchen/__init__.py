@@ -37,10 +37,11 @@ def supports_int8_decode() -> bool:
         return False
 
 
-def supports_gated_delta_deferred() -> bool:
+def supports_gated_delta_deferred(control_ints: int = 26) -> bool:
+    """Check a control ABI size; the no-argument form checks the legacy 26-entry ABI."""
     try:
         native = _load_extension().kitchen
-        return (getattr(native, "gated_delta_ctl_ints", 0) == 26
+        return (getattr(native, "gated_delta_ctl_ints", 0) == control_ints
                 and all(hasattr(native, name) for name in ("deltanet_conv_deferred", "gated_delta_decode_deferred")))
     except (AttributeError, ImportError):
         return False

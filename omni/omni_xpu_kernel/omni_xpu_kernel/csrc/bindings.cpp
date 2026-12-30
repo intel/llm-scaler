@@ -964,7 +964,7 @@ PYBIND11_MODULE(_C, m) {
     kitchen.def("decode_step_merge", &omni_xpu::kitchen::decode_step_merge,
         py::arg("out"), py::arg("lse"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("merged"));
     kitchen.def("decode_tree_merge", &omni_xpu::kitchen::decode_tree_merge);
-    kitchen.attr("gated_delta_ctl_ints") = 26;
+    kitchen.attr("gated_delta_ctl_ints") = 50;
     kitchen.def("int8_decode_update", &omni_xpu::kitchen::int8_decode_update);
     kitchen.def("int8_decode", &omni_xpu::kitchen::int8_decode);
     kitchen.def("deltanet_conv_deferred", &omni_xpu::kitchen::deltanet_conv_deferred);
