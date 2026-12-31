@@ -17,6 +17,13 @@ def supports_decode_attention() -> bool:
         return False
 
 
+def supports_decode_attention_window() -> bool:
+    try:
+        return hasattr(_load_extension().kitchen, "decode_attention_window")
+    except (AttributeError, ImportError):
+        return False
+
+
 @compile_op("kitchen_decode_tree_merge", _meta.void, mutates_args=("merged",))
 def decode_tree_merge(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor,
                       k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor,
@@ -37,10 +44,11 @@ def supports_int8_decode() -> bool:
         return False
 
 
-def supports_gated_delta_deferred() -> bool:
+def supports_gated_delta_deferred(control_ints: int = 26) -> bool:
+    """Check a control ABI size; the no-argument form checks the legacy 26-entry ABI."""
     try:
         native = _load_extension().kitchen
-        return (getattr(native, "gated_delta_ctl_ints", 0) == 26
+        return (getattr(native, "gated_delta_ctl_ints", 0) == control_ints
                 and all(hasattr(native, name) for name in ("deltanet_conv_deferred", "gated_delta_decode_deferred")))
     except (AttributeError, ImportError):
         return False
@@ -108,6 +116,15 @@ def decode_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     if torch.compiler.is_compiling():
         return torch.ops.omni_xpu.kitchen_decode_attention(q, k, v, lengths, causal)
     out, lse = _load_extension().kitchen.decode_attention(q, k, v, lengths, causal)
+    return out, lse
+
+
+@compile_op("kitchen_decode_attention_window", _meta.kitchen_decode_window)
+def decode_attention_window(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                            lengths: torch.Tensor, causal: bool, window: int) -> tuple[torch.Tensor, torch.Tensor]:
+    if torch.compiler.is_compiling():
+        return torch.ops.omni_xpu.kitchen_decode_attention_window(q, k, v, lengths, causal, window)
+    out, lse = _load_extension().kitchen.decode_attention_window(q, k, v, lengths, causal, window)
     return out, lse
 
 
@@ -485,6 +502,7 @@ __all__ = [
     "deltanet_conv_deferred", "gated_delta_decode_deferred", "supports_gated_delta_deferred",
     "int8_decode_update", "int8_decode", "supports_int8_decode",
     "decode_attention", "decode_step_merge", "decode_tree_merge", "supports_decode_attention",
+    "decode_attention_window", "supports_decode_attention_window",
     "deltanet_conv_step",
     "gated_delta_decode_fused",
     "group_norm_stats3d",

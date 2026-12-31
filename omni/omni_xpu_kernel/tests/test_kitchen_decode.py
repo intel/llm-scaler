@@ -24,6 +24,68 @@ def reference(q, k, v, lengths, causal=True):
     return out, lse
 
 
+def reference_ring(q, k, v, ends, window, causal):
+    batch, heads, rows, dim = q.shape
+    groups = heads // k.shape[1]
+    out = torch.zeros(batch, rows, heads * dim, device=q.device, dtype=q.dtype)
+    lse = torch.full((batch, heads, rows), -torch.inf, device=q.device)
+    for batch_index, end in enumerate(ends):
+        for row in range(rows):
+            limit = end - rows + row + 1 if causal else end
+            positions = range(max(0, limit - window), max(0, limit))
+            slots = [position % k.shape[2] for position in positions]
+            if not slots:
+                continue
+            keys = k[batch_index, :, slots].repeat_interleave(groups, 0).float()
+            values = v[batch_index, :, slots].repeat_interleave(groups, 0).float()
+            scores = (q[batch_index, :, row, None].float() * keys).sum(-1) * dim**-0.5
+            out[batch_index, row] = (scores.softmax(-1)[..., None] * values).sum(1).flatten()
+            lse[batch_index, :, row] = scores.logsumexp(-1)
+    return out, lse
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("rows", [1, 4, 8])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_ring_decode_matches_reference(dim, rows, causal):
+    assert kitchen.supports_decode_attention_window()
+    torch.manual_seed(194)
+    q = torch.randn(2, 6, rows, dim, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(2, 2, 31, dim + 8, device="xpu", dtype=q.dtype)[..., :dim]
+    v = torch.randn_like(k)
+    for end in (0, 5, 23, 30, 31, 32, 70, 2**31 + 5):
+        ends = [end, max(0, end - 3)]
+        dtype = torch.int64 if end >= 2**31 else torch.int32
+        lengths = torch.tensor(ends, device="xpu", dtype=dtype)
+        actual, lse = kitchen.decode_attention_window(q, k, v, lengths, causal, 23)
+        expected, expected_lse = reference_ring(q, k, v, ends, 23, causal)
+        torch.testing.assert_close(actual, expected, rtol=.01, atol=.003)
+        torch.testing.assert_close(lse, expected_lse, rtol=1e-4, atol=.001)
+
+
+@pytest.mark.parametrize("capacity,window", [(257, 241), (777, 700), (2059, 2048)])
+@pytest.mark.parametrize("causal", [False, True])
+def test_native_ring_decode_multiple_tiles_and_splits(capacity, window, causal):
+    q = torch.randn(1, 4, 8, 64, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, capacity, 64, device="xpu", dtype=q.dtype)
+    v = torch.randn_like(k)
+    for end in (0, 7, window - 1, capacity, capacity + 1, 3 * capacity + 7):
+        lengths = torch.tensor([end], device="xpu", dtype=torch.int64)
+        actual, lse = kitchen.decode_attention_window(q, k, v, lengths, causal, window)
+        expected, expected_lse = reference_ring(q, k, v, [end], window, causal)
+        torch.testing.assert_close(actual, expected, rtol=.01, atol=.003)
+        torch.testing.assert_close(lse, expected_lse, rtol=1e-4, atol=.001)
+
+
+def test_native_ring_decode_rejects_invalid_window():
+    q = torch.zeros(1, 2, 8, 64, device="xpu", dtype=torch.bfloat16)
+    k = torch.zeros(1, 1, 31, 64, device="xpu", dtype=q.dtype)
+    lengths = torch.tensor([31], device="xpu", dtype=torch.int32)
+    for window in (-1, 0, 25, 32):
+        with pytest.raises(RuntimeError, match="ring decode"):
+            kitchen.decode_attention_window(q, k, k, lengths, True, window)
+
+
 @pytest.mark.parametrize("dim", [64, 128, 256])
 @pytest.mark.parametrize("seq", [1, 4, 8])
 @pytest.mark.parametrize("ratio", [1, 2, 5])

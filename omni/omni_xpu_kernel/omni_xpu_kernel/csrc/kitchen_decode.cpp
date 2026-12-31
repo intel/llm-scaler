@@ -64,19 +64,20 @@ struct Int8Reader {
         return float(V[slab*512*256+d*512+r])*vs[slab*256+d];
     }
 };
-template<typename Length,typename Reader> class DecodeChunks;
-template<typename Length,typename Reader> class DecodeCombine;
+template<typename Length,typename Reader,bool Ring> class DecodeChunks;
+template<typename Length,typename Reader,bool Ring> class DecodeCombine;
 class DecodeStepMerge;
 
-template<typename Length,typename Reader>
+template<typename Length,typename Reader,bool Ring=false>
 void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
                    bool causal, torch::Tensor& output, torch::Tensor& lse,
-                   int HK,int cap, Reader data,bool shared_length=false) {
+                   int HK,int cap, Reader data,bool shared_length=false,int window=0) {
     const int B=q.size(0), H=q.size(1), S=q.size(2), D=q.size(3);
     const int groups=H/HK, rows=groups*S;
     const int packs=(rows+ROWS-1)/ROWS;
-    const int splits=std::min(32, std::max(1, (cap+255)/256));
-    const int split_tiles=((cap+TILE-1)/TILE+splits-1)/splits;
+    const int span=Ring ? window+(causal?S-1:0) : cap;
+    const int splits=std::min(32, std::max(1, (span+255)/256));
+    const int split_tiles=((span+TILE-1)/TILE+splits-1)/splits;
     auto partial=torch::empty({B,H,S,splits,D}, q.options().dtype(at::kFloat));
     auto statistics=torch::empty({B,H,S,splits}, q.options().dtype(at::kFloat));
     const Length* lens=lengths.data_ptr<Length>();
@@ -86,7 +87,7 @@ void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
     auto submit=[&](sycl::handler& cgh) {
         sycl::local_accessor<float,2> sq(sycl::range<2>(ROWS,256),cgh), sp(sycl::range<2>(ROWS,TILE),cgh);
         sycl::local_accessor<float,1> bm(ROWS,cgh), bs(ROWS,cgh);
-        cgh.parallel_for<DecodeChunks<Length,Reader>>(
+        cgh.parallel_for<DecodeChunks<Length,Reader,Ring>>(
             sycl::nd_range<1>(size_t(B)*HK*packs*splits*WG,WG),
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
                 int idx=it.get_group(0), split=idx%splits; idx/=splits;
@@ -95,12 +96,15 @@ void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
                 const int t=it.get_local_id(0), lane=t%SG, warp=t/SG;
                 const auto sg=it.get_sub_group();
                 const int64_t raw_length=lens[shared_length?0:b];
-                const int64_t length=raw_length<0?0:(raw_length>cap?cap:raw_length);
-                int limit[ROWS]; int max_limit=0;
+                const int64_t length=raw_length<0?0:(!Ring && raw_length>cap?cap:raw_length);
+                const int64_t first=Ring && length>span ? length-span : 0;
+                const int first_slot=Ring ? int(first%cap) : 0;
+                int limit[ROWS], lower[ROWS]; int max_limit=0;
                 for(int g=0;g<ROWS;++g) {
                     const int row=pack*ROWS+g, h=kh*groups+row/S, s=row%S;
                     const int64_t end_row=length-(causal?S-s-1:0);
-                    limit[g]=row<rows && end_row>0 ? int(end_row) : 0;
+                    limit[g]=row<rows && end_row>first ? int(end_row-first) : 0;
+                    lower[g]=Ring && end_row-first>window ? int(end_row-first-window) : 0;
                     max_limit=sycl::max(max_limit,limit[g]);
                     if(t<D) sq[g][t]=row<rows ? data.query(b,h,s,t) : 0.f;
                 }
@@ -108,19 +112,23 @@ void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
                 float acc[ROWS]={}, maximum[ROWS], denominator[ROWS]={};
                 for(int g=0;g<ROWS;++g) maximum[g]=-INFINITY;
                 const int begin=split*split_tiles*TILE;
-                const int end=sycl::min(cap,begin+split_tiles*TILE);
+                const int end=sycl::min(span,begin+split_tiles*TILE);
                 for(int base=begin;base<end && base<max_limit;base+=TILE) {
                     // One subgroup owns one key row; its loaded key is shared
                     // across the packed GQA/query rows before the next load.
                     for(int r=warp;r<TILE;r+=WG/SG) {
                         const bool live=base+r<max_limit;
+                        int slot=base+r;
+                        if constexpr (Ring) {
+                            if(live) slot=slot>=cap-first_slot ? slot-(cap-first_slot) : slot+first_slot;
+                        }
                         float kv[8];
-                        for(int d=0;d<D/SG;++d) kv[d]=live?data.key(b,kh,base+r,lane+SG*d):0.f;
+                        for(int d=0;d<D/SG;++d) kv[d]=live?data.key(b,kh,slot,lane+SG*d):0.f;
                         for(int g=0;g<ROWS;++g) {
                             float dot=0.f;
                             for(int d=0;d<D/SG;++d) dot+=kv[d]*sq[g][lane+SG*d];
                             dot=sycl::reduce_over_group(sg,dot,sycl::plus<float>());
-                            if(lane==0) sp[g][r]=base+r<limit[g]?dot*scale:-INFINITY;
+                            if(lane==0) sp[g][r]=base+r<limit[g] && base+r>=lower[g]?dot*scale:-INFINITY;
                         }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
@@ -144,7 +152,9 @@ void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
                             denominator[g]=denominator[g]*old+bs[g]*factor[g]; maximum[g]=m;
                         }
                         for(int r=0;r<TILE && base+r<max_limit;++r) {
-                            const float value=data.value(b,kh,base+r,t);
+                            int slot=base+r;
+                            if constexpr (Ring) slot=slot>=cap-first_slot ? slot-(cap-first_slot) : slot+first_slot;
+                            const float value=data.value(b,kh,slot,t);
                             for(int g=0;g<ROWS;++g) {
                                 const float weight=sp[g][r]*factor[g];
                                 if(weight>0) acc[g]+=weight*value;
@@ -166,7 +176,7 @@ void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
     utils::submit_kernel(submit,q.device(),"kitchen_decode_chunks");
     BF16* out=static_cast<BF16*>(output.data_ptr()); float* ls=lse.data_ptr<float>();
     auto combine=[&](sycl::handler& cgh) {
-        cgh.parallel_for<DecodeCombine<Length,Reader>>(sycl::nd_range<1>(size_t(B)*H*S*WG,WG),
+        cgh.parallel_for<DecodeCombine<Length,Reader,Ring>>(sycl::nd_range<1>(size_t(B)*H*S*WG,WG),
             [=](sycl::nd_item<1> it) {
                 const int index=it.get_group(0), d=it.get_local_id(0);
                 const int s=index%S, h=index/S%H, b=index/(S*H);
@@ -186,18 +196,38 @@ void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
 }
 }
 
-std::vector<torch::Tensor> decode_attention(torch::Tensor q, torch::Tensor k,
-    torch::Tensor v, torch::Tensor lengths, bool causal) {
+static std::vector<torch::Tensor> decode_attention_impl(torch::Tensor q, torch::Tensor k,
+    torch::Tensor v, torch::Tensor lengths, bool causal, int64_t window) {
     validate_qkv(q,k,v);
     TORCH_CHECK(lengths.device()==q.device() && lengths.dim()==1
                 && lengths.size(0)==q.size(0) && lengths.is_contiguous()
                 && (lengths.scalar_type()==at::kInt || lengths.scalar_type()==at::kLong),
                 "decode lengths must be contiguous XPU int32/int64 [B]");
+    TORCH_CHECK(window>=0 && window<=k.size(2)
+                && (!window || !causal || window+q.size(2)-1<=k.size(2)),
+                "ring decode requires capacity >= window + query_length - 1");
     auto out=torch::empty({q.size(0),q.size(2),q.size(1)*q.size(3)},q.options());
     auto lse=torch::empty({q.size(0),q.size(1),q.size(2)},q.options().dtype(at::kFloat));
-    if(lengths.scalar_type()==at::kInt) launch_decode<int32_t>(q,lengths,causal,out,lse,k.size(1),k.size(2),DenseReader{view(q),view(k),view(v)});
-    else launch_decode<int64_t>(q,lengths,causal,out,lse,k.size(1),k.size(2),DenseReader{view(q),view(k),view(v)});
+    const DenseReader data{view(q),view(k),view(v)};
+    if(lengths.scalar_type()==at::kInt) {
+        if(window) launch_decode<int32_t,DenseReader,true>(q,lengths,causal,out,lse,k.size(1),k.size(2),data,false,window);
+        else launch_decode<int32_t>(q,lengths,causal,out,lse,k.size(1),k.size(2),data);
+    } else {
+        if(window) launch_decode<int64_t,DenseReader,true>(q,lengths,causal,out,lse,k.size(1),k.size(2),data,false,window);
+        else launch_decode<int64_t>(q,lengths,causal,out,lse,k.size(1),k.size(2),data);
+    }
     return {out,lse};
+}
+
+std::vector<torch::Tensor> decode_attention(torch::Tensor q, torch::Tensor k,
+    torch::Tensor v, torch::Tensor lengths, bool causal) {
+    return decode_attention_impl(q,k,v,lengths,causal,0);
+}
+
+std::vector<torch::Tensor> decode_attention_window(torch::Tensor q, torch::Tensor k,
+    torch::Tensor v, torch::Tensor lengths, bool causal, int64_t window) {
+    TORCH_CHECK(window>0, "ring decode requires a positive window");
+    return decode_attention_impl(q,k,v,lengths,causal,window);
 }
 
 std::vector<torch::Tensor> decode_quantized(torch::Tensor q,torch::Tensor qi,torch::Tensor qs,

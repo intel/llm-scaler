@@ -20,6 +20,10 @@ def kitchen_decode(q, k, v, lengths, causal=True):
             q.new_empty(q.shape[:3], dtype=torch.float32))
 
 
+def kitchen_decode_window(q, k, v, lengths, causal, window):
+    return kitchen_decode(q, k, v, lengths, causal)
+
+
 def kitchen_int8_decode(query, key, value, key_scale, value_scale, length, capacity):
     return kitchen_decode(query, key, value, length, False)
 

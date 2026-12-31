@@ -25,6 +25,7 @@ across those native ABI boundaries.
 | `svdq` | SVDQuant W4A4 dequantization, INT4 GEMM, and post-processing |
 | `int8` | INT8 quantization, linear, fused GELU/SwiGLU, and ConvRot operations |
 | `rotary` | Rotary embedding and Comfy Kitchen-compatible RoPE operations |
+| `kitchen` | Comfy Kitchen decode, ring-window attention, and fused operators |
 
 The exact native symbols available in an installed artifact can be inspected
 without relying on a hard-coded capability list:
@@ -34,6 +35,11 @@ import omni_xpu_kernel as omni
 
 print(omni.native_capabilities())
 ```
+
+`kitchen.supports_decode_attention_window()` checks for native ring-window
+decode. It accepts BF16 Q/K/V with head dimensions 64, 128, or 256 and up to
+eight query rows; lengths are absolute positions. For causal queries the cache
+capacity must be at least `window + query_rows - 1`.
 
 The D72 vision entry point keeps Q/K/V, online softmax and output in FP32.
 Its matrix products use three TF32 high/low products rather than a single

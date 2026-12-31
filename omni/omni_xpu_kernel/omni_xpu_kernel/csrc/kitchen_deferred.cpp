@@ -12,7 +12,7 @@
 
 namespace omni_xpu::kitchen {
 namespace {
-constexpr int SLOT=8, D=128, RG=4, RPG=D/RG;
+constexpr int SLOT=16, D=128, RG=4, RPG=D/RG;
 constexpr int CTL_INTS=2+3*SLOT;
 template<typename T> class DeferredConv;
 template<typename T> class DeferredGates;
@@ -21,7 +21,7 @@ template<typename T> class DeferredDelta;
 void ctl_check(const torch::Tensor& ctl,const torch::Tensor& ref) {
     TORCH_CHECK(ctl.device()==ref.device() && ctl.scalar_type()==at::kInt
         && ctl.dim()==1 && ctl.numel()==CTL_INTS && ctl.is_contiguous(),
-        "ctl must be contiguous XPU int32 [26]");
+        "ctl must be contiguous XPU int32 [50]");
 }
 void tensor_check(const torch::Tensor& t,const torch::Tensor& ref,
                   at::ScalarType dtype,at::IntArrayRef shape,const char* label) {
@@ -190,7 +190,7 @@ torch::Tensor delta_launch(torch::Tensor x,torch::Tensor wa,torch::Tensor wb,
 void deltanet_conv_deferred(torch::Tensor proj,torch::Tensor state,torch::Tensor weight,
     std::optional<torch::Tensor> bias,torch::Tensor proj_buf,torch::Tensor qkv_buf,torch::Tensor ctl) {
     TORCH_CHECK(proj.device().is_xpu() && proj.dim()==3 && proj.is_contiguous()
-        && proj.size(0)>0 && proj.size(1)>0 && proj.size(1)<=SLOT && proj.size(2)>0,"deferred conv requires XPU [B,S,C], 1<=S<=8");
+        && proj.size(0)>0 && proj.size(1)>0 && proj.size(1)<=SLOT && proj.size(2)>0,"deferred conv requires XPU [B,S,C], 1<=S<=16");
     const int B=proj.size(0),C=proj.size(2);
     TORCH_CHECK(state.dim()==3 && state.size(0)==B && state.size(1)==C,"conv state must be [B,C,KS-1]");
     tensor_check(state,proj,proj.scalar_type(),state.sizes(),"conv_state");
@@ -209,7 +209,7 @@ torch::Tensor gated_delta_decode_deferred(torch::Tensor x,torch::Tensor wa,torch
     torch::Tensor dt,torch::Tensor gd,torch::Tensor state,int64_t key_dim,int64_t hk,double scale,
     torch::Tensor z,torch::Tensor nw,double eps,torch::Tensor qkv,torch::Tensor gates,torch::Tensor sums,torch::Tensor ctl) {
     TORCH_CHECK(x.device().is_xpu() && x.dim()==3 && x.is_contiguous() && x.size(0)>0
-        && x.size(1)>0 && x.size(1)<=SLOT && x.size(2)>0,"deferred GDN requires XPU [B,S,HD], 1<=S<=8");
+        && x.size(1)>0 && x.size(1)<=SLOT && x.size(2)>0,"deferred GDN requires XPU [B,S,HD], 1<=S<=16");
     TORCH_CHECK(state.dim()==4 && state.size(1)>0 && state.size(2)==D && state.size(3)==D
         && hk>0 && state.size(1)%hk==0 && key_dim==hk*D,"deferred GDN requires DK=DV=128 and valid head groups");
     const int B=x.size(0),S=x.size(1),HV=state.size(1),C=2*key_dim+HV*D;
