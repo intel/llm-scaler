@@ -6,6 +6,9 @@ namespace omni_xpu::kitchen {
 std::vector<torch::Tensor> decode_attention(
     torch::Tensor q, torch::Tensor k, torch::Tensor v,
     torch::Tensor lengths, bool causal);
+std::vector<torch::Tensor> decode_attention_window(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v,
+    torch::Tensor lengths, bool causal, int64_t window);
 void decode_step_merge(torch::Tensor out, torch::Tensor lse,
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor merged);
 void decode_tree_merge(torch::Tensor out, torch::Tensor lse,

@@ -42,7 +42,7 @@ APIS = {
     "sdp": ("sdp",),
     "linear": ("onednn_w8a16_fp8", "try_onednn_w8a16_fp8"),
     "layout": ("cat_pad_bmg",),
-    "kitchen": ("decode_attention", "decode_step_merge", "decode_tree_merge", "int8_decode_update", "int8_decode",
+    "kitchen": ("decode_attention", "decode_attention_window", "decode_step_merge", "decode_tree_merge", "int8_decode_update", "int8_decode",
                 "deltanet_conv_deferred", "gated_delta_decode_deferred",
                 "deltanet_conv_step", "gated_delta_decode_fused",
                 "gemv_awq_w4a16",
@@ -143,12 +143,14 @@ def case(api, *, dtype=torch.bfloat16, rows=3):
                 return function, (sk,sv,key,value,ks,vs,length,512,True), {}
             kitchen.int8_decode_update(sk,sv,key,value,ks,vs,length,512,True)
             return function, (_rand((1,2,1,256)),key,value,ks,vs,length,512), {}
-        if name in ("decode_attention", "decode_step_merge"):
+        if name in ("decode_attention", "decode_attention_window", "decode_step_merge"):
             q = _rand((1, 4, 2, 256))
-            k = _rand((1, 2, 7 if name == "decode_attention" else 2, 256))
+            k = _rand((1, 2, 7 if name != "decode_step_merge" else 2, 256))
             v = torch.randn_like(k)
             if name == "decode_attention":
                 return function, (q,k,v,torch.tensor([7], device="xpu", dtype=torch.int32)), {}
+            if name == "decode_attention_window":
+                return function, (q,k,v,torch.tensor([9], device="xpu", dtype=torch.int32),True,6), {}
             return function, (_rand((1,2,1024)), _rand((1,4,2),torch.float32), q,k,v,
                               torch.empty(1,2,1024,device="xpu",dtype=torch.bfloat16)), {}
         if name == "decode_tree_merge":
@@ -399,7 +401,7 @@ def test_public_tensor_inventory_has_no_unclassified_api():
     assert controls == RUNTIME_CONTROLS
     assert not controls.intersection(API_NAMES)
     assert actual == set(API_NAMES)
-    assert len(actual) == 98
+    assert len(actual) == 99
 
 
 @pytest.mark.parametrize("api", API_NAMES)

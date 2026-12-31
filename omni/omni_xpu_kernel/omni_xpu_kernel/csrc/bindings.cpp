@@ -961,6 +961,8 @@ PYBIND11_MODULE(_C, m) {
         "kitchen", "Native Comfy Kitchen XPU operators");
     kitchen.def("decode_attention", &omni_xpu::kitchen::decode_attention,
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("lengths"), py::arg("causal")=true);
+    kitchen.def("decode_attention_window", &omni_xpu::kitchen::decode_attention_window,
+        py::arg("q"), py::arg("k"), py::arg("v"), py::arg("lengths"), py::arg("causal"), py::arg("window"));
     kitchen.def("decode_step_merge", &omni_xpu::kitchen::decode_step_merge,
         py::arg("out"), py::arg("lse"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("merged"));
     kitchen.def("decode_tree_merge", &omni_xpu::kitchen::decode_tree_merge);
